@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
-import {mkdtempSync,writeFileSync,symlinkSync,linkSync,rmSync,mkdirSync,renameSync} from 'node:fs';
+import {mkdtempSync,realpathSync,writeFileSync,symlinkSync,linkSync,rmSync,mkdirSync,renameSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {attachDiscovery,planningCue,requestSection} from '../src/work-discovery.mjs';
@@ -28,7 +28,8 @@ const pair='notes/east.md and notes/west.md', three='notes/east.md, notes/north.
 const ask='Compare the findings with citations from '+pair+'.';
 const later='Зістав факти з посиланнями з кожного файлу в notes/.';
 function setup(t){
- const cwd=mkdtempSync(join(tmpdir(),'work-')),root=join(cwd,'notes');mkdirSync(root);
+ // macOS /tmp and /var are aliases. Positive cases need the physical profile root.
+ const cwd=realpathSync(mkdtempSync(join(tmpdir(),'work-'))),root=join(cwd,'notes');mkdirSync(root);
  t.after(()=>rmSync(cwd,{recursive:true,force:true}));
  for(const name of ['east','north','west'])writeFileSync(join(root,name+'.md'),'TEXT_CANARY '.repeat(1400));
  const pi=Object.assign(new EventEmitter(),{events:new EventEmitter(),getActiveTools:()=>['read','delegate','delegate_workflow','delegate_collect']}), out=[], calls=[];
@@ -49,6 +50,11 @@ function setup(t){
  return [{role:'assistant',stopReason:'toolUse',content:[{type:'toolCall',id:'t',name:'ls',arguments:{path:'notes/'}}]},{...e,role:'toolResult',isError:false,content}];};
  return Object.assign(s,{start,begin,hook,request,ls,ctx});
 }
+test('a profile under an aliased parent cannot authorize source discovery',t=>{
+ const s=setup(t),alias=join(s.cwd,'alias');symlinkSync(s.cwd,alias,'dir');
+ s.ctx.cwd=alias;s.profile.root=join(alias,'notes');s.start();s.begin();
+ assert.equal(s.request(),undefined);assert.equal(s.out[0]?.mode,'solo');assert.equal(s.calls.length,0);
+});
 test('ordinary input without annotations; ephemeral proposal, no path or content echo',t=>{
  const s=setup(t);s.start();s.begin();const r=s.request();assert.equal(s.out[0]?.mode,'one');assert.equal(s.out[0]?.at,'plan');
  assert.deepEqual(s.calls,[['a/reader','b/reader'],['a/reader','b/reader']]);assert.ok(s.out[0].estimate.total<s.out[0].estimate.solo);
