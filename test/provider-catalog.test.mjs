@@ -48,7 +48,8 @@ test("GPT API Astra metadata derives the complete native vision/reasoning profil
     }],
   }], { confidence: "observed" });
   const resource = registry.resources["openai/gpt-6-astra"];
-  assert.deepEqual(resource.catalog, { name: "GPT-6 Astra", contextWindow: 272_000, maxTokens: 128_000 });
+  assert.deepEqual(resource.catalog, { name: "GPT-6 Astra", contextWindow: 272_000, maxTokens: 128_000,
+    efforts: { supported: ["off", "minimal", "low", "medium", "high"], automatic: [] } });
   assert.deepEqual(registry.profiles[resource.profile].supports, ["code_reasoning", "large_context", "text_generation", "vision_input"]);
 });
 

@@ -50,6 +50,7 @@ New metered tasks retain physical-attempt counts across restart; old interrupted
 
 | Path | Recovery mechanism | Regression evidence |
 |---|---|---|
+| Model and reasoning evidence | Refresh native capabilities independently of public data. On catalog failure retain unexpired evidence only; reselect on effort drift. | `test/dynamic-routing.test.mjs`, `test/public-model-catalog.test.mjs`, `test/jev-active-resolver.test.mjs` |
 | Automatic preparation outside Enter | Visible-message-triggered deferred single-flight preparation, rate limit/deadline/shutdown fencing; no idle inference polling | `test/background-readiness.test.mjs`, `test/live-readiness-parent.test.mjs` |
 | First-use tool readiness and every-launch gate | Cold isolated canary, exact binding/expiry, short fresh availability, fail-closed qualified roster | `test/route-qualification.test.mjs`, `test/readiness-regressions.test.mjs`, fresh-host inventory/resolver tests |
 | Multiple Pi controller catalogs | Namespaced merge preserves peer resources and observed health | `a second controller narrow catalog…` regression |

@@ -10,11 +10,13 @@
  * that lists it.
  */
 import { randomUUID } from "node:crypto";
+import { DatabaseSync } from 'node:sqlite';
 import {
-  closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync,
+  chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync,
   renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { basename, join, resolve, sep } from "node:path";
+import { workflowReportNode } from './workflow-identity.mjs';
 
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/;
 const STATUSES = new Set(["completed", "failed", "blocked", "handback"]);
@@ -35,12 +37,10 @@ export function reportOwnerJob(report, readJob) {
   if (!report || typeof report.taskId !== "string" || !TASK_ID.test(report.taskId)) return undefined;
   const direct = readJob(report.taskId);
   if (direct) return direct; // Never use logicalId to override an existing task's owner.
-  const parts = typeof report.logicalId === "string" ? report.logicalId.split("/") : [];
-  if (parts.length !== 2 || !parts.every(id => TASK_ID.test(id))) return undefined;
-  const [rootId, nodeId] = parts;
+  const rootId = typeof report.logicalId === 'string' ? report.logicalId.split('/')[0] : undefined;
+  if (!rootId || !TASK_ID.test(rootId)) return undefined;
   const job = readJob(rootId);
-  if (job?.kind !== "workflow" || job.jobId !== rootId || report.taskId !== `${rootId}-${nodeId}`) return undefined;
-  const node = job.nodes?.find(entry => entry.id === nodeId);
+  const node = workflowReportNode(job, report);
   return node && node.result?.reportTaskId === report.taskId ? job : undefined;
 }
 
@@ -138,6 +138,9 @@ function validate(report) {
       throw new Error(`report ${field} must be a bounded string`);
     }
   }
+  if (report.resumeCount !== undefined && (!Number.isSafeInteger(report.resumeCount) || report.resumeCount < 0)) {
+    throw new Error("report resumeCount must be a non-negative integer");
+  }
   if (report.usage !== undefined) {
     if (!report.usage || typeof report.usage !== "object" || Array.isArray(report.usage)) throw new Error("report usage must be an object");
     for (const field of ["input", "output", "cacheRead", "cacheWrite", "turns"]) {
@@ -167,11 +170,24 @@ function normalizeForWrite(report) {
 }
 
 /** Persist a settled report atomically. Throws on any schema violation — callers catch. */
-export function writeReport(root, report) {
+function withReportLock(root, action) {
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const path = join(root, '.report-lock.sqlite');
+  const db = new DatabaseSync(path); chmodSync(path, 0o600);
+  try {
+    db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
+    try { const result = action(); db.exec('COMMIT'); return result; }
+    catch (e) { db.exec('ROLLBACK'); throw e; }
+  } finally { db.close(); }
+}
+export function writeReport(root, report) { return withReportLock(root, () => writeReportLocked(root, report)); }
+function writeReportLocked(root, report) {
   const normalized = normalizeForWrite(report);
   validate(normalized);
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const path = reportPath(root, normalized.taskId);
+  const fence = `${path}.generation`;
+  if (existsSync(fence) && Number(readFileSync(fence, 'utf8')) !== (normalized.resumeCount ?? 0)) throw new Error('report generation is stale or unadmitted');
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(normalized, null, 2)}\n`, { mode: 0o600 });
   renameSync(tmp, path);
@@ -186,6 +202,7 @@ export function readReport(root, taskId) {
   try {
     const value = JSON.parse(readFileSync(path, "utf8"));
     validate(value);
+    if (existsSync(`${path}.generation`) && Number(readFileSync(`${path}.generation`, 'utf8')) !== (value.resumeCount ?? 0)) return undefined;
     const readAt = readReadMarker(root, taskId, value.completedAt);
     if (readAt !== undefined) value.readAt = value.readAt === null || value.readAt === undefined
       ? readAt : Math.min(value.readAt, readAt);
@@ -216,9 +233,13 @@ export function unreadReports(root) {
 }
 
 /** Mark a report read. Returns the updated report, or undefined when it does not exist. */
-export function markReportRead(root, taskId, now = Date.now()) {
+export function markReportRead(root, taskId, now = Date.now(), expectedGeneration) {
+  return withReportLock(root, () => markReportReadLocked(root, taskId, now, expectedGeneration));
+}
+function markReportReadLocked(root, taskId, now, expectedGeneration) {
   const initial = readReport(root, taskId);
   if (!initial) return undefined;
+  if (expectedGeneration !== undefined && (initial.resumeCount ?? 0) !== expectedGeneration) throw new Error('read generation is stale');
   if (initial.readAt !== null) return initial;
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const readAt = Math.max(now, initial.completedAt);
@@ -234,13 +255,17 @@ export function markReportRead(root, taskId, now = Date.now()) {
   }
   const current = readReport(root, taskId);
   if (!current) return undefined;
-  writeReport(root, { ...current, readAt: current.readAt ?? readAt });
+  writeReportLocked(root, { ...current, readAt: current.readAt ?? readAt });
   return readReport(root, taskId);
 }
 
 /** Claim one pending wake before dispatch. Claimed-but-unmarked wakes never auto-replay. */
-export function claimReportWake(root, taskId, now = Date.now()) {
+export function claimReportWake(root, taskId, now = Date.now(), expectedGeneration) {
+  return withReportLock(root, () => claimReportWakeLocked(root, taskId, now, expectedGeneration));
+}
+function claimReportWakeLocked(root, taskId, now, expectedGeneration) {
   const initial = readReport(root, taskId);
+  if (initial && expectedGeneration !== undefined && (initial.resumeCount ?? 0) !== expectedGeneration) return undefined;
   if (!initial || initial.readAt !== null || initial.wakeAt !== null || initial.wakeClaimedAt !== null) return undefined;
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const token = randomUUID();
@@ -263,7 +288,7 @@ export function claimReportWake(root, taskId, now = Date.now()) {
   const current = readReport(root, taskId);
   if (!current || current.readAt !== null || current.wakeAt !== null) return undefined;
   try {
-    writeReport(root, { ...current, wakeClaimedAt: createdAt });
+    writeReportLocked(root, { ...current, wakeClaimedAt: createdAt });
     const persisted = readReport(root, taskId);
     return persisted?.readAt === null ? persisted : undefined;
   } catch (error) {
@@ -274,9 +299,13 @@ export function claimReportWake(root, taskId, now = Date.now()) {
 }
 
 /** Mark a terminal report's automatic parent wake as consumed by Pi. */
-export function markReportWoken(root, taskId, now = Date.now()) {
+export function markReportWoken(root, taskId, now = Date.now(), expectedGeneration) {
+  return withReportLock(root, () => markReportWokenLocked(root, taskId, now, expectedGeneration));
+}
+function markReportWokenLocked(root, taskId, now, expectedGeneration) {
   const report = readReport(root, taskId);
   if (!report) return undefined;
+  if (expectedGeneration !== undefined && (report.resumeCount ?? 0) !== expectedGeneration) throw new Error('wake generation is stale');
   if (report.wakeAt !== null && report.wakeAt !== undefined) return report;
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const wakeAt = Math.max(now, report.completedAt);
@@ -291,7 +320,7 @@ export function markReportWoken(root, taskId, now = Date.now()) {
   }
   const current = readReport(root, taskId);
   if (!current) return undefined;
-  writeReport(root, { ...current, wakeAt: current.wakeAt ?? wakeAt });
+  writeReportLocked(root, { ...current, wakeAt: current.wakeAt ?? wakeAt });
   return readReport(root, taskId);
 }
 
@@ -299,14 +328,32 @@ export function markReportWoken(root, taskId, now = Date.now()) {
  * Reset a report and its read/wake markers when an owner explicitly resumes a ticket.
  * This allows the resumed turn's subsequent report to wake the parent and appear unread.
  */
-export function resetReportForResume(root, taskId) {
+export function resetReportForResume(root, taskId, options = {}) {
+  return withReportLock(root, () => resetReportForResumeLocked(root, taskId, options));
+}
+function resetReportForResumeLocked(root, taskId, { resumeCount } = {}) {
+  const current = readReport(root, taskId);
+  const generation = resumeCount ?? ((current?.resumeCount ?? 0) + 1);
+  if (!Number.isSafeInteger(generation) || generation < 1) throw new Error("invalid resume generation");
+  if (current && (current.resumeCount ?? 0) >= generation) throw new Error("cannot archive current resume generation");
+  // Validate the id before constructing any archive path. Preserve receipts rather than
+  // deleting them; each rename is restart-safe while the job retains resumePending.
+  reportPath(root, taskId);
+  const archive = join(root, "history", taskId, String(generation - 1));
+  mkdirSync(archive, { recursive: true, mode: 0o700 });
+  const fence = `${reportPath(root, taskId)}.generation`;
+  if (existsSync(fence) && Number(readFileSync(fence, 'utf8')) > generation) throw new Error('resume generation has been superseded');
+  writeFileSync(fence, String(generation), { mode: 0o600 });
   for (const path of [
     reportPath(root, taskId),
     readMarkerPath(root, taskId),
     wakeClaimPath(root, taskId),
     wakeSentPath(root, taskId),
   ]) {
-    try { rmSync(path, { force: true }); } catch { /* best effort */ }
+    if (!existsSync(path)) continue;
+    const destination = join(archive, basename(path));
+    if (existsSync(destination)) throw new Error("resume archive already contains this receipt");
+    renameSync(path, destination);
   }
 }
 
@@ -315,6 +362,9 @@ export function resetReportForResume(root, taskId) {
  * result the owner has not seen yet is not garbage, however old it is.
  */
 export function pruneReports(root, now = Date.now(), retentionMs = REPORT_READ_RETENTION_MS) {
+  return withReportLock(root, () => pruneReportsLocked(root, now, retentionMs));
+}
+function pruneReportsLocked(root, now, retentionMs) {
   if (!Number.isSafeInteger(retentionMs) || retentionMs < 60_000) throw new Error("report retention must be at least one minute");
   let pruned = 0;
   for (const report of listReports(root)) {

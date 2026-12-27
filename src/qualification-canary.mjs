@@ -46,7 +46,8 @@ export function createQualificationCanary({runner,root,sessionsRoot,now=Date.now
       const route=result.route?.at(-1);
       const valid=!signal?.aborted&&result.status==='completed'&&route?.resourceId===resourceId
         &&result.text?.trim()===expected&&observedRead(sessionsRoot,childId,path);
-      const reason=signal?.aborted?'cancelled':result.status==='completed'?'canary_answer_or_tool_mismatch':classifyChildFailure(result.error,{readOnly:true});
+      const reason=signal?.aborted?'cancelled':result.status==='completed'?'canary_answer_or_tool_mismatch'
+        :result.error==='clock_regression_detected'?'clock_regression_detected':classifyChildFailure(result.error,{readOnly:true});
       const original=typeof result.error==='string'?result.error.replace(/\s+/g,' ').trim().slice(0,500):'';
       // This is technical readiness evidence, NOT task acceptance or learned model quality.
       const reports=join(root,'reports');

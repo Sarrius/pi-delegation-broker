@@ -9,10 +9,10 @@ const output = execFileSync(npm, ["pack", "--dry-run", "--json"], { cwd: root, e
 const packed = JSON.parse(output);
 if (!Array.isArray(packed) || packed.length !== 1 || !Array.isArray(packed[0]?.files)) throw new Error("npm pack did not return one package file manifest");
 const names = packed[0].files.map((file) => file.path);
-const forbidden = /(^|\/)(?:test|tests|patches|evidence|node_modules)(?:\/|$)|(?:^|\/)(?:auth\.json|.*\.sqlite(?:-wal|-shm)?|.*\.log|.*\.patch)$/i;
+const forbidden = /(^|\/)(?:test|tests|patches|evidence|node_modules)(?:\/|$)|(?:^|\/)(?:auth\.json|(?:public-model-catalog|model-criteria-).*\.json|.*\.sqlite(?:-wal|-shm)?|.*\.log|.*\.patch)$/i;
 const leaked = names.filter((name) => forbidden.test(name));
 if (leaked.length) throw new Error(`Refusing package with non-public artifacts: ${leaked.join(", ")}`);
-for (const required of ["package.json", "README.md", "LICENSE", "SECURITY.md", "CHANGELOG.md", "docs/INTEGRATION.md", "docs/LIVE-VALIDATION-PLAN.md", "docs/JEV.md", "docs/RESOURCE-AVAILABILITY.md", "src/index.mjs", "src/jev-advisor.mjs", "src/jev-pi-advisory.mjs", "src/jev-routing-shadow.mjs", "src/jev-active-routing.mjs", "src/jev-decision.mjs", "src/jev-engine-settings.mjs", "src/jev-engine-metrics.mjs", "src/model-criteria.mjs", "src/model-criteria-v1.json", "src/live-readiness.mjs"]) {
+for (const required of ["package.json", "README.md", "LICENSE", "SECURITY.md", "CHANGELOG.md", "docs/INTEGRATION.md", "docs/LIVE-VALIDATION-PLAN.md", "docs/JEV.md", "docs/RESOURCE-AVAILABILITY.md", "src/index.mjs", "src/jev-advisor.mjs", "src/jev-pi-advisory.mjs", "src/jev-routing-shadow.mjs", "src/jev-active-routing.mjs", "src/jev-decision.mjs", "src/jev-engine-settings.mjs", "src/jev-engine-metrics.mjs", "src/model-criteria.mjs", "src/public-model-catalog.mjs", "src/live-readiness.mjs", "src/work-discovery.mjs", "src/planning-shadow.mjs", "src/workflow-recovery.mjs", "src/workflow-identity.mjs", "src/retained-verification.mjs"]) {
   if (!names.includes(required)) throw new Error(`npm package is missing required file: ${required}`);
 }
 const unpackedSize = packed[0].unpackedSize;
@@ -30,7 +30,7 @@ const unpackedSize = packed[0].unpackedSize;
 // admission preview sharing exact-route checks with launch, the closed tool-call/result
 // proxy protocol and native-provider boundary, while still catching accidental fixtures,
 // credentials, or generated artifacts. The package remains source-only: every byte is reviewable
-// .mjs/.ts/.md or the curated public model-criteria JSON. The extra 0.1 MiB covers the reviewed shared history, ownership
+// .mjs/.ts/.md; public catalogs must stay outside the package. The extra 0.1 MiB covers the reviewed shared history, ownership
 // and availability modules plus their product contract, not generated payloads.
 // The additional 0.05 MiB covers the optional Jev client, isolated Pi consumer and docs.
 // A further 16 KiB covers audited failure attribution, durable budget/attempt recovery,
@@ -54,7 +54,9 @@ const unpackedSize = packed[0].unpackedSize;
 // newer paths. Keep these functional modules rather than trim them to fit a stale
 // budget. Owner-authorized manifest review raises the ceiling to 1.55 MB (~35 KiB
 // headroom); required-file, forbidden-artifact and permission gates are unchanged.
-const MAX_UNPACKED_BYTES = 1_585_000;
+// Workflow recovery adds three public source modules; the reviewed manifest has
+// 110 source/documentation files (~1.607 MB), with no fixtures or private artifacts.
+const MAX_UNPACKED_BYTES = 1_620_000;
 if (!Number.isSafeInteger(unpackedSize) || unpackedSize > MAX_UNPACKED_BYTES) throw new Error(`npm package is unexpectedly large: ${unpackedSize} > ${MAX_UNPACKED_BYTES}`);
 const packageJson = statSync(join(root, "package.json"));
 if ((packageJson.mode & 0o022) !== 0) throw new Error("package.json permissions must not grant group/other write access");

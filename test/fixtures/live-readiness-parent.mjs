@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {projectSystem} from './project-system.mjs';
 import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import childProcess from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
@@ -52,7 +53,7 @@ const ctx={cwd:process.cwd(),sessionManager:{getSessionId:()=> 'live-probe-owner
 },ui:{notify(){}}};
 try {
 hooks.get('session_start')({},ctx);
-const cold=hooks.get('before_agent_start')({prompt:'Ordinary owner input',systemPrompt:'BASE'});
+const cold=projectSystem(hooks,ctx,'Ordinary owner input');
 assert.ok(!cold || typeof cold.then!=='function','ordinary Enter never awaits controller startup or qualification');
 assert.match(cold?.systemPrompt??'',/cached only/);
 assert.match(cold?.systemPrompt??'',/none currently cached/);
@@ -104,7 +105,7 @@ assert.doesNotMatch(JSON.stringify(result),/fixture-parent-only-secret|private p
 assert.equal(result.details.availabilityGuarantee,false);
 const callsBeforePrompt=calls;
 for(let i=0;i<3;i++){
- const cached=hooks.get('before_agent_start')({prompt:`Ordinary owner input ${i}`,systemPrompt:'BASE'});
+ const cached=projectSystem(hooks,ctx,`Ordinary owner input ${i}`);
  assert.ok(!cached || typeof cached.then!=='function','warm prompt roster is synchronous too');
  assert.match(cached?.systemPrompt??'',/cached only/);
  assert.match(cached?.systemPrompt??'',/BASE/);

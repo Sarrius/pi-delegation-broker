@@ -1,12 +1,5 @@
-/**
- * Controller-owned reasoning-mode compatibility.
- *
- * A brokered child never chooses its own thinking level, so the controller must not hand a
- * leased model a mode that model rejects. Some current families always reason and refuse an
- * explicit "off" (z.ai GLM-5.x answers 400 "This model always engages in thinking and cannot
- * be disabled"). Denying the launch would be wrong — the route is healthy, only the requested
- * mode is invalid — so the controller raises the mode to the weakest accepted one instead.
- */
+/** Some families reject disabling reasoning (e.g. GLM-5.x). Use their
+ * minimum without treating a mode mismatch as an unhealthy account. */
 const ALWAYS_REASONING = Object.freeze([
   Object.freeze({ provider: /^zai$/, model: /^glm-5\./ }),
   Object.freeze({ provider: /^openrouter$/, model: /^z-ai\/glm-5\./ }),
@@ -15,6 +8,39 @@ const ALWAYS_REASONING = Object.freeze([
 ]);
 
 const LEVELS = Object.freeze(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+// Pi may silently clamp an unsupported level. The selector and both native
+// boundaries must agree. 'off' is the existing omit-effort request, not a
+// claim that a provider can turn internal reasoning off.
+export function nativeEfforts(model, provider = model.provider, api = model.api) {
+  const {reasoning, thinkingLevelMap: map, compat} = model;
+  const codex = /^openai-codex(?:-account-\d+)?$/.test(provider);
+  const unsupported = api === 'openai-completions'
+    && (!compat?.thinkingFormat || compat.thinkingFormat === 'openai')
+    && (compat?.supportsReasoningEffort === false || (/^cursor(?:-account-\d+)?$/.test(provider)
+      && (reasoning !== true || compat?.supportsReasoningEffort !== true)));
+  const supported = LEVELS.filter(level => {
+    if (level === 'off') return true;
+    if (reasoning === false || unsupported || map?.[level] === null) return false;
+    if (codex && level === 'low' && !(api === 'openai-codex-responses' && reasoning === true && map?.low === 'low')) return false;
+    if (['xhigh','max'].includes(level) && !map?.[level]) return false;
+    return !LEVELS.includes(map?.[level]) || map[level] === level;
+  });
+  // Automatic increases require affirmative, exact local metadata. A public
+  // catalog must never enable a level the native runtime did not advertise.
+  const automatic = supported.filter(l => l !== 'off' && reasoning === true && map?.[l] === l);
+  return Object.freeze({supported:Object.freeze(supported), automatic:Object.freeze(automatic)});
+}
+
+export function validAutoSelection(selection, request) {
+  const level = selection?.autoThinking;
+  if (['lookup','summary'].includes(request?.routingTaskClass)) return false;
+  if (request?.modelTier === 'cheap' || selection?.modelTier === 'cheap') return ['minimal','low'].includes(level);
+  if (['minimal','low','medium','high'].includes(level)) return true;
+  return ['xhigh','max'].includes(level) && request?.modelTier === 'frontier'
+    && selection.modelTier === 'frontier' && selection.comparison === 'model_effort' && !!selection.protocol
+    && ['native_subscription','included_subscription'].includes(selection.billingPool);
+}
 
 /** True when the model refuses an explicitly disabled reasoning mode. */
 export function requiresReasoning({ provider, modelId } = {}) {

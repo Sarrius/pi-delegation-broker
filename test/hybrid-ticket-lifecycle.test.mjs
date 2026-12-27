@@ -221,6 +221,8 @@ test("Stage 2: Resumable Ticket lifecycle across delegation-job-store, report-st
     const { created, job } = submitJob(jobsDir, {
       schemaVersion: 1,
       jobId: "ticket-auth",
+      inputBudgetPolicy: "metered_default_v1",
+      outputBudgetPolicy: "metered_default_v2",
       kind: "task",
       status: "submitted",
       tier: "standard",
@@ -347,6 +349,7 @@ test("Stage 2: Resumable Ticket lifecycle across delegation-job-store, report-st
     );
     const finalReport = writeReport(reportsDir, {
       taskId: "ticket-auth",
+      resumeCount: resumedJob.resumeCount,
       logicalId: "ticket-auth",
       task: "Implement OAuth token refresh",
       status: "completed",
@@ -478,7 +481,7 @@ test("Stage 1 & 4: pi-behavioral-enforcement registers broker_report and auto-de
     assert.equal(obsDecision, undefined);
     assert.equal(aborts, 0);
 
-    // 2. Calling broker_report with state="blocked" records report and aborts the turn cleanly
+    // 2. A blocked report terminates cleanly without cancelling the provider.
     const reportTool = tools.get("broker_report");
     const reportExec = await reportTool.execute("report-1", {
       state: "blocked",
@@ -510,7 +513,8 @@ test("Stage 1 & 4: pi-behavioral-enforcement registers broker_report and auto-de
       },
       { abort() { aborts++; } },
     );
-    assert.equal(aborts, 1, "broker_report(blocked) must abort the current child turn cleanly");
+    assert.equal(reportExec.terminate, true, "blocked report stops the automatic follow-up");
+    assert.equal(aborts, 0, "blocked report must not become a provider abort/error");
   } finally {
     await hooks.get("session_shutdown")?.();
     for (const [key, value] of Object.entries(saved)) {
@@ -671,6 +675,11 @@ test("Mid-run 429 failover carries over broker_report(progress) and partial git 
     assert.match(spawnPrompts[1], /Prior attempt progress before provider failover/);
     assert.match(spawnPrompts[1], /Updated step1\.txt; about to update step2\.txt\./);
     assert.match(spawnPrompts[1], /Carried-over worktree changes already applied in your workspace: step1\.txt/);
+    const treesBefore = execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: repoDir, encoding: "utf8" });
+    await assert.rejects(runner.spawn({ childId: "bad-carryover", cwd: repoDir,
+      isolation: "worktree", prompt: "Continue carried-over work", seedPatch: "not a patch" }), /controller carryover patch failed/);
+    assert.equal(spawnPrompts.length, 2, "invalid carryover must never launch a fresh child with false progress context");
+    assert.equal(execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: repoDir, encoding: "utf8" }), treesBefore);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

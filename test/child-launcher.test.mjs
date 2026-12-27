@@ -87,7 +87,14 @@ test("explicit tool selection retains controller behavioral tools", async () => 
     assert.equal(argv[argv.indexOf("--model") + 1], "glm-5.3");
     const toolsIndex = argv.indexOf("--tools");
     assert.notEqual(toolsIndex, -1);
-    assert.equal(argv[toolsIndex + 1], "read,broker_declare_action,broker_checkpoint,propose_patch");
+    assert.equal(argv[toolsIndex + 1], "read,broker_declare_action,broker_checkpoint,broker_report,propose_patch");
+    const reported = { state: "blocked", question: "Which marker?" };
+    emit({ type: "tool_execution_end", toolName: "read", result: { details: { brokerChildReport: reported } } });
+    assert.equal(spawned.session.lastChildReport, undefined, "other tools cannot impersonate broker_report");
+    emit({ type: "tool_execution_end", toolName: "broker_report", isError: true, result: { details: { brokerChildReport: reported } } });
+    assert.equal(spawned.session.lastChildReport, undefined, "failed tools cannot publish a child status");
+    emit({ type: "tool_execution_end", toolName: "broker_report", result: { details: { brokerChildReport: reported } } });
+    assert.equal(spawned.session.lastChildReport.state, "blocked");
     emit({ type: "tool_execution_end", result: { details: { brokerGuardTerminal: { status: "no_progress" } } } });
     emit({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "This operation was aborted", content: [] } });
     assert.equal(spawned.session.latestAssistantMessage.errorMessage, "controller behavioral terminal: no_progress");
@@ -184,6 +191,31 @@ function fakeRpc({ afterIdleStates = 0, onPrompt } = {}) {
   };
   return { rpc, events: () => emit };
 }
+
+test("attested launch rejects a missing or unexpected active tool before handing off work", async t => {
+  const root = mkdtempSync(join(tmpdir(), "child-pinned-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const requiredActiveTools = ["read", "ls", "broker_declare_action", "broker_checkpoint", "broker_report"];
+  for (const activeTools of [requiredActiveTools.slice(1), [...requiredActiveTools, "bash"]]) {
+    const { rpc } = fakeRpc();
+    let args;
+    await assert.rejects(spawnBrokeredChild({
+      spec: { model: "broker-proxy/deepseek-flash", tools: ["read", "ls", "bash"] },
+      parentCwd: root, sessionsDir: join(root, "sessions"), childPiEntry: process.execPath,
+      launchPolicy: { environment: { PI_BROKER_EXPECT_BEHAVIORAL_TOOLS: "1" }, launcherAttestation: {},
+        offline: true, extensionPaths: [], requiredActiveTools },
+      spawnRpc(command, options) {
+        args = command;
+        const shim = JSON.parse(readFileSync(options.env.PI_SUBAGENT_SHIM_SPEC, "utf8"));
+        writeFileSync(shim.toolReportPath, JSON.stringify({ activeTools }));
+        return rpc;
+      },
+    }), /Required active tools missing|outside the bound controller loadout/);
+    assert.equal(args[args.indexOf("--tools") + 1], requiredActiveTools.join(","));
+    assert.ok(args.includes("--offline") && args.includes("--no-mcp"));
+    assert.equal((await rpc.exited).signal, "SIGKILL");
+  }
+});
 
 async function spawnSession(root, rpc) {
   return spawnBrokeredChild({

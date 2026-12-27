@@ -44,6 +44,30 @@ test('concurrent first callers share one canary, while cancellation stops only t
  while(!finish)await new Promise(r=>setTimeout(r,1));controller.abort();assert.equal((await a).reason,'cancelled');
  finish();assert.equal((await b).status,'verified');assert.equal(calls,1);await f.gate.close();
 });
+for (const freshFirst of [true,false]) test(`a cold roster racing admission uses one compatibility child (admission first: ${freshFirst})`,async()=>{
+ let release; const gate=new Promise(resolve=>{release=resolve;});
+ let canaries=0, pings=0;
+ const f=fixture({canary:async()=>{canaries++;await gate;return {status:'verified',evidence:'isolated_tool_roundtrip'};},
+  probe:async()=>{pings++;return {status:'verified'};}});
+ try {
+  const a=f.gate.check('p/m',{fresh:freshFirst});
+  const b=f.gate.check('p/m',{fresh:!freshFirst});
+  await new Promise(resolve=>setImmediate(resolve));
+  release();
+  assert.deepEqual((await Promise.all([a,b])).map(x=>x.status),['verified','verified']);
+  assert.equal(canaries,1,'one route and effort need only one cold compatibility proof');
+  assert.equal(pings,freshFirst?0:1,'admission must still independently recheck after inventory');
+ } finally {release();await f.gate.close();}
+});
+test('cancelling a fresh check waiting on roster compatibility cannot poison or cancel the roster',async()=>{
+ let release; const gate=new Promise(resolve=>{release=resolve;});
+ let calls=0; const f=fixture({canary:async()=>{calls++;await gate;return {status:'verified',evidence:'isolated_tool_roundtrip'};}});
+ const roster=f.gate.check('p/m');
+ const controller=new AbortController(); const admission=f.gate.check('p/m',{fresh:true,signal:controller.signal});
+ await new Promise(resolve=>setImmediate(resolve));controller.abort();
+ assert.equal((await admission).reason,'cancelled');release();assert.equal((await roster).status,'verified');
+ assert.equal(f.gate.cached('p/m').status,'verified');assert.equal(calls,1);await f.gate.close();
+});
 test('shutdown bounds an uncooperative canary and cannot create proof',async()=>{
  const f=fixture({canary:async()=>new Promise(()=>{})});const result=f.gate.check('p/m');
  await new Promise(r=>setTimeout(r,1));await f.gate.close();assert.notEqual((await result).status,'verified');

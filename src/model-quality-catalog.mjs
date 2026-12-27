@@ -1,15 +1,6 @@
-/**
- * Research-backed automatic quality floor.
- *
- * Currency answers "not obsolete". It cannot answer "worth delegating work to": an
- * aggregator can publish a brand-new tiny/free model beside a current frontier model. This
- * controller policy admits only researched current families to automatic routing. User tiers
- * still override it; learned affinities can only reorder resources already above this floor.
- *
- * First-party/mixed native routes that a live `/models` listing ranks as generation 0/1
- * are admitted even before the regex table is edited. Aggregators stay allow-listed:
- * a brand-new listing there is not proof of quality.
- */
+/** Admission limits only. Neither the order of these rules nor distance to a tier
+ * is a suitability score. Public data cannot promote a model across this gate,
+ * authorize premium spending or make an unknown reseller a trusted provider. */
 import { providerClassFor } from "./model-provenance-policy.mjs";
 
 const RULES = Object.freeze([
@@ -17,8 +8,7 @@ const RULES = Object.freeze([
   // routes. Provenance enforcement is the hard gate; these rules only assign quality inside it.
   { provider: /^cursor(-account-\d+)?$/, model: /^(cursor-grok-4\.6|grok-4\.6|composer-2\.5)/, quality: "frontier" },
   { provider: /^cursor(-account-\d+)?$/, model: /^(cursor-grok-4\.5|grok-4\.5|composer-2(?:-|$))/, quality: "standard" },
-  // Direct subscription/API routes. GPT API spending remains explicit-policy-only; this table
-  // classifies quality but never broadens automatic billing provenance.
+  // Model class cannot authorize API spending.
   { provider: /^(openai|openai-codex(?:-account-\d+)?)$/, model: /^gpt-6-astra(?:-|$)/, quality: "apex" },
   { provider: /^anthropic(-account-\d+)?$/, model: /^claude-fable-5(?:[-.]1)?(?:-|$)/, quality: "apex" },
   { provider: /^openrouter$/, model: /^(openai\/gpt-6-astra|anthropic\/claude-fable-5(?:[-.]1)?)(?::batch)?$/, quality: "apex" },
@@ -60,11 +50,7 @@ export function qualityForModel({ provider, modelId, generation } = {}) {
   // Freshness is not permission to reinterpret a premium alias as ordinary capacity.
   if (/astra|fable/i.test(modelId)) return undefined;
   const providerClass = providerClassFor(provider);
-  // A vendor's own metered API serves that vendor's current lineup, so every model it
-  // advertises is admitted at `standard` without a per-model table. Promotion to
-  // `frontier`/`apex` still requires a researched rule above; a metered model is never
-  // auto-promoted, and a metered `frontier` request stays explicit-only at the eligibility
-  // layer. This is what makes "all of this provider's models" work without a hardcoded list.
+  // Vendor-native metered listings default to standard, never automatic frontier.
   if (providerClass === "metered_native") return "standard";
   if (providerClass !== "first_party_subscription" && providerClass !== "mixed_subscription") return undefined;
   if (generation === 0) return "frontier";

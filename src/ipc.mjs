@@ -4,7 +4,7 @@ import { createConnection, createServer } from "node:net";
 import { dirname } from "node:path";
 import { captureProviderContext, MAX_PROVIDER_CONTEXT_BYTES } from "./provider-context.mjs";
 import { captureLosslessJson } from "./lossless-json.mjs";
-import { compileEffectiveChildCapability } from "./capability-compiler.mjs";
+import { BEHAVIORAL_TOOLS, compileEffectiveChildCapability } from "./capability-compiler.mjs";
 import { BehavioralRunMonitor } from "./behavior-monitor.mjs";
 import { ArtifactPipeline } from "./artifact-pipeline.mjs";
 import { AttemptSettlement, ProviderStreamAssembler, createAttemptRouteSnapshot, outcomeProperties } from "./provider-protocol.mjs";
@@ -236,7 +236,7 @@ export class BrokerIpcServer {
       if (method === "readyTasks") return this.#broker.readyTasks();
       if (method === "claimReadyTask") return this.#broker.claimReadyTask(params.taskId, params.leaseId, params.contract, now);
       if (method === "trackLeasedTask") return this.#broker.trackLeasedTask(params.contract, params.leaseId, params.fencingToken, now);
-      if (method === "abandonClaimedTask") return this.#broker.abandonClaimedTask(params.taskId, params.leaseId, params.fencingToken, now);
+      if (method === "abandonClaimedTask") return this.#broker.abandonClaimedTask(params.taskId, params.leaseId, params.fencingToken, now, params.retire);
       if (method === "releaseClaimedTaskForVerification") return this.#broker.releaseClaimedTaskForVerification(params.taskId, params.leaseId, params.fencingToken, now);
       if (method === "finalizeVerifiedTask") return this.#broker.finalizeVerifiedTask(params.taskId, params.leaseId, params.fencingToken, params.verification, now);
       if (method === "reschedulePending") return this.#broker.reschedulePending(params.taskId, params.recoveryOwner, params.eligibleAt, now);
@@ -521,7 +521,7 @@ export class BrokerIpcServer {
     if (captured.value.tools.length > 0) {
       const bound = this.#broker.effectiveChildCapabilityForLease?.(lease.leaseId, lease.fencingToken, Date.now());
       const allowed = bound?.status === "bound" && Array.isArray(bound.capability?.allowedTools)
-        ? new Set(["broker_declare_action", "broker_checkpoint", ...bound.capability.allowedTools])
+        ? new Set([...BEHAVIORAL_TOOLS, ...bound.capability.allowedTools])
         : undefined;
       if (!allowed || captured.value.tools.some((tool) => !allowed.has(tool.name))) {
         this.#broker.release(lease.leaseId, lease.fencingToken, "provider tool capability is not bound", Date.now());

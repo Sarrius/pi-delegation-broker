@@ -27,6 +27,7 @@
 
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs";
 import { dirname } from "node:path";
+import { providerClassFor } from "./model-provenance-policy.mjs";
 
 /** Generations 0 and 1 are routable by default; 2+ only as an explicitly marked last resort. */
 export const LEGACY_GENERATION = 2;
@@ -291,9 +292,14 @@ export function buildCurrencyMap({ resources, liveListings, servedModels, evalua
     const staleByDate = Number.isSafeInteger(createdAt)
       && createdAt > 0
       && (familyNewest.get(fact.family) ?? createdAt) - createdAt > FAMILY_STALENESS_MS;
+    // A versionless id has no age relative to numbered siblings. Only the
+    // vendor's live metered listing can supply this fact. Missing, stale and
+    // rerouted ids must still fail the existing freshness gates.
+    const liveUnversioned = listed === true && fact.version === null && !aliasOf
+      && providerClassFor(provider) === 'metered_native';
     const generation = (listed === false || staleByDate)
       ? Math.max(fact.generation, LEGACY_GENERATION)
-      : fact.generation;
+      : liveUnversioned ? 0 : fact.generation;
     currency[`${provider}/${modelId}`] = Object.freeze({
       generation,
       listed,

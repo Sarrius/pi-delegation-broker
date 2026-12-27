@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { retryAfterMs } from "./provider-probe.mjs";
+import { nativeEfforts } from "./model-thinking-policy.mjs";
 import { connect } from "node:net";
 import * as piAI from "@earendil-works/pi-ai";
 
@@ -33,15 +35,8 @@ const LOOPBACK_PROBE_TTL_MS = 5_000;
 const SUPPORTED_CACHE_RETENTION = new Set(["none", "short", "long"]);
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
-/** Pi's OpenAI-Completions adapter needs positive reasoning/effort metadata to send
- * reasoning_effort. Missing/false support is not proof of an executable non-off level.
- * Other declared thinking formats can carry it in separate fields; do not infer those here. */
-function cursorEffortUnsupported(provider: string, model: any, apiDialect: string, requested: unknown): boolean {
-	return /^cursor(?:-account-\d+)?$/.test(provider)
-		&& apiDialect === "openai-completions"
-		&& typeof requested === "string" && requested !== "off" && THINKING_LEVELS.has(requested)
-		&& (model?.reasoning !== true || (model?.compat?.supportsReasoningEffort !== true
-			&& (!model?.compat?.thinkingFormat || model.compat.thinkingFormat === "openai")));
+function effortUnsupported(model: any, api: string, requested: unknown): boolean {
+	return requested !== undefined && !nativeEfforts(model, model.provider, api).supported.includes(requested);
 }
 
 // An active low recommendation needs positive route evidence, not Pi's permissive default.
@@ -100,6 +95,13 @@ type NormalizedEvent =
 
 function digest(value: string): string {
 	return createHash("sha256").update(value).digest("hex");
+}
+
+// Fixed categories only: arbitrary tool names can carry private provider output.
+function unadvertisedToolReason(name: string): string {
+	if (name.startsWith("mcp_pi_")) return "tool_not_advertised_prefixed";
+	if (["read", "grep", "ls", "find", "test"].includes(name)) return `tool_not_advertised_${name}`;
+	return "tool_not_advertised";
 }
 
 function fixedProviderReason(value: string): string | undefined {
@@ -235,6 +237,22 @@ function headerValue(headers: unknown, name: string): string | undefined {
 	const record = headers as Record<string, unknown>;
 	const exact = record[name] ?? record[name.toLowerCase()] ?? record[name.toUpperCase()];
 	return typeof exact === "string" ? exact : undefined;
+}
+
+// On older Pi hosts Anthropic's SDK throws on non-2xx before onResponse.
+// Observe the actual messages response on this request only. No second send,
+// body consumption, global fetch replacement or inference from error prose.
+function responseOptions(provider: string, api: string | undefined, onResponse: (response: any) => void) {
+	if (api !== "anthropic-messages" || !/^anthropic(?:-account-\d+)?$/.test(provider)) return { onResponse };
+	const send = globalThis.fetch;
+	return { onResponse, fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+		const response = await send(input, init);
+		if (response.status >= 400) {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (URL.canParse(url) && new URL(url).pathname.endsWith("/v1/messages")) onResponse(response);
+		}
+		return response;
+	} };
 }
 
 function responsePayload(status: unknown, headers: unknown): Record<string, unknown> {
@@ -519,10 +537,10 @@ export function createControllerProvider({
 			return Object.freeze({ status: "unavailable", reason: "api_dialect_unavailable", scope: "resource" });
 		}
 		if (!apiDialect) return Object.freeze({ status: "unavailable", reason: "api_dialect_unavailable", scope: "resource" });
-		if (cursorEffortUnsupported(parsed.provider, model, apiDialect, request?.requestedThinking)
-			|| ((/^openai-codex(?:-account-\d+)?$/.test(parsed.provider) && request?.requestedThinking === "low"
-				|| (request?.requireExactEffortSupport === true && request?.requestedThinking !== "off"))
-				&& !codexLowAttested(parsed.provider, model, apiDialect))) {
+		if (effortUnsupported(model, apiDialect, request?.requestedThinking)
+			|| (request?.automaticThinking && !nativeEfforts(model, parsed.provider, apiDialect).automatic.includes(request.requestedThinking))
+			|| (request?.requireExactEffortSupport === true && request?.requestedThinking !== "off"
+				&& !(request?.requestedThinking === "low" && codexLowAttested(parsed.provider, model, apiDialect)))) {
 			return Object.freeze({ status: "unavailable", reason: "reasoning_effort_unsupported", scope: "resource" });
 		}
 		// The last thing a lease needs is an endpoint that still exists on paper. A dead local bridge
@@ -608,11 +626,11 @@ export function createControllerProvider({
 					maxRetries: 0, timeoutMs, cacheRetention: "none", sessionId: `broker-readiness-${randomUUID()}`,
 					...(codexLowAttested(parsed.provider, model, apiDialect) ? { reasoning: "low" } : {}),
 					...(requiresSseTransport(parsed.provider, auth.baseUrl ?? model.baseUrl) ? { transport: "sse" } : {}),
-					onResponse: (response: any) => {
+					...responseOptions(parsed.provider, apiDialect, (response: any) => {
 						responseStatus = Number.isSafeInteger(response?.status) ? response.status : undefined;
 						const headers = response?.headers;
 						retryDelay = retryAfterMs(headers?.get?.("retry-after") ?? headers?.["retry-after"], now());
-					},
+					}),
 				},
 			);
 			let textSeen = false;
@@ -686,9 +704,7 @@ export function createControllerProvider({
 		}
 		const apiDialect = modelApi(model, parsed.provider, modelRegistry);
 		if (!apiDialect) throw new Error("controller provider model API dialect is unavailable");
-		if (cursorEffortUnsupported(parsed.provider, model, apiDialect, requestedReasoning)
-			|| (/^openai-codex(?:-account-\d+)?$/.test(parsed.provider) && requestedReasoning === "low"
-				&& !codexLowAttested(parsed.provider, model, apiDialect))) {
+		if (effortUnsupported(model, apiDialect, requestedReasoning)) {
 			throw new Error("controller reasoning effort is unsupported by the selected model");
 		}
 		const nativeModel = Object.freeze({ ...model, api: apiDialect });
@@ -816,7 +832,7 @@ export function createControllerProvider({
 						...(preparePayload ? {
 							onPayload: (payload: unknown, model: any) => preparePayload(payload, model, snapshot),
 						} : {}),
-						onResponse,
+						...responseOptions(binding.provider, binding.model.api, onResponse),
 					},
 				);
 			} catch (error) {
@@ -915,7 +931,7 @@ export function createControllerProvider({
 						const index = event.contentIndex;
 						if (!Number.isSafeInteger(index) || index < 0 || openBlocks.has(index)) {
 							terminalSeen = true;
-							yield terminal("malformed_provider_frame", FIXED_REASONS.unsupportedTools);
+							yield terminal("malformed_provider_frame", "tool_start_invalid");
 							return;
 						}
 						nativeContentStarted = true;
@@ -928,13 +944,13 @@ export function createControllerProvider({
 						const block = openBlocks.get(index);
 						if (!block || block.type !== "tool_call" || typeof event.delta !== "string") {
 							terminalSeen = true;
-							yield terminal("malformed_provider_frame", FIXED_REASONS.unsupportedTools);
+							yield terminal("malformed_provider_frame", "tool_delta_invalid");
 							return;
 						}
 						const bytes = Buffer.byteLength(event.delta, "utf8");
 						if (block.bytes + bytes > snapshot.maxOutputBytes || totalOutputBytes + bytes > snapshot.maxOutputBytes) {
 							terminalSeen = true;
-							yield terminal("malformed_provider_frame", FIXED_REASONS.unsupportedTools);
+							yield terminal("malformed_provider_frame", "tool_output_limit");
 							return;
 						}
 						block.value += event.delta;
@@ -946,42 +962,38 @@ export function createControllerProvider({
 						const index = event.contentIndex;
 						const block = openBlocks.get(index);
 						const toolCall = event.toolCall;
-						const unsupportedField = toolCall && typeof toolCall === "object"
-							? Object.keys(toolCall).find((key) => !["type", "id", "name", "arguments"].includes(key))
-							: undefined;
-					if (!block || block.type !== "tool_call" || !toolCall || typeof toolCall !== "object"
-							|| unsupportedField || toolCall.type !== "toolCall"
-							|| typeof toolCall.id !== "string" || !TOOL_CALL_ID.test(toolCall.id)
-							|| seenToolCallIds.has(toolCall.id) || typeof toolCall.name !== "string" || !TOOL_NAME.test(toolCall.name)
-							|| !toolNames.has(toolCall.name) || !toolCall.arguments || typeof toolCall.arguments !== "object"
-							|| Array.isArray(toolCall.arguments)) {
+						// Validate a complete call before exposing any of its frames to the proxy. Never
+						// forward SDK argumentsError text: it may contain the raw provider payload.
+						let reason: string | undefined;
+						if (!block || block.type !== "tool_call" || !toolCall || typeof toolCall !== "object"
+							|| toolCall.type !== "toolCall") reason = "tool_call_invalid";
+						else if (Object.hasOwn(toolCall, "argumentsError")) reason = "tool_arguments_invalid";
+						else if (Object.keys(toolCall).some(key => !["type", "id", "name", "arguments"].includes(key))) reason = "tool_call_invalid";
+						else if (typeof toolCall.id !== "string" || !TOOL_CALL_ID.test(toolCall.id)) reason = "tool_id_invalid";
+						else if (seenToolCallIds.has(toolCall.id)) reason = "tool_id_duplicate";
+						else if (typeof toolCall.name !== "string" || !TOOL_NAME.test(toolCall.name)) reason = "tool_name_invalid";
+						else if (!toolNames.has(toolCall.name)) reason = unadvertisedToolReason(toolCall.name);
+						else if (!toolCall.arguments || typeof toolCall.arguments !== "object" || Array.isArray(toolCall.arguments)) reason = "tool_arguments_invalid";
+						if (reason || !block) {
 							terminalSeen = true;
-							yield terminal("malformed_provider_frame", FIXED_REASONS.unsupportedTools);
+							yield terminal("malformed_provider_frame", reason);
 							return;
 						}
-						let argumentsJson: string;
-						try { argumentsJson = JSON.stringify(toolCall.arguments); } catch {
+						try {
+							if (!block.value) {
+								block.value = JSON.stringify(toolCall.arguments);
+								block.bytes = Buffer.byteLength(block.value, "utf8");
+								totalOutputBytes += block.bytes;
+							}
+							// SDK key order may differ. Preserve original bytes for the proxy; never
+							// accept repaired JSON, reordered arrays, coerced values or missing fields.
+							if (totalOutputBytes > snapshot.maxOutputBytes) reason = "tool_output_limit";
+							else if (!isDeepStrictEqual(JSON.parse(block.value), toolCall.arguments)) reason = "tool_arguments_mismatch";
+						} catch { reason = "tool_arguments_invalid"; }
+						if (reason) {
 							terminalSeen = true;
-							yield terminal("malformed_provider_frame", FIXED_REASONS.unsupportedTools);
+							yield terminal("malformed_provider_frame", reason);
 							return;
-						}
-						const value = block.value || argumentsJson;
-						let parsedArguments: unknown;
-						try { parsedArguments = JSON.parse(value); } catch {
-							terminalSeen = true;
-							yield terminal("malformed_provider_frame", FIXED_REASONS.unsupportedTools);
-							return;
-						}
-						if (!parsedArguments || typeof parsedArguments !== "object" || Array.isArray(parsedArguments)
-							|| JSON.stringify(parsedArguments) !== argumentsJson || Buffer.byteLength(value, "utf8") > snapshot.maxOutputBytes) {
-							terminalSeen = true;
-							yield terminal("malformed_provider_frame", FIXED_REASONS.unsupportedTools);
-							return;
-						}
-						if (!block.value) {
-							block.value = value;
-							block.bytes = Buffer.byteLength(value, "utf8");
-							totalOutputBytes += block.bytes;
 						}
 						seenToolCallIds.add(toolCall.id);
 						yield { type: "block_start", payload: { index, blockType: "tool_call", id: toolCall.id, name: toolCall.name } };
@@ -1003,7 +1015,7 @@ export function createControllerProvider({
 						) ?? false);
 						terminalSeen = true;
 						if (event.reason === "toolUse" || toolCallSeen) {
-							if (!toolCallSeen) yield terminal("malformed_provider_frame", FIXED_REASONS.unsupportedTools);
+							if (!toolCallSeen) yield terminal("malformed_provider_frame", "tool_call_missing");
 							else yield terminal("succeeded_terminal", undefined, "tool_use");
 						} else if (event.reason === "stop") {
 							yield terminal(semanticOutput ? "succeeded_terminal" : "empty_response", undefined, "stop");
@@ -1012,7 +1024,7 @@ export function createControllerProvider({
 						} else if (event.reason === "aborted") {
 							yield terminal("cancelled_after_send");
 						} else if (event.reason === "deferred") {
-							yield terminal("malformed_provider_frame", FIXED_REASONS.unsupportedTools);
+							yield terminal("malformed_provider_frame", "tool_deferred_unsupported");
 						} else if (event.reason === "error") {
 							const classification = errorClassification(responseStatus, messageText(event.message), Boolean(options.signal?.aborted), headersSeen, nativeContentStarted || semanticOutput);
 							yield terminal(classification.outcome, classification.reason);

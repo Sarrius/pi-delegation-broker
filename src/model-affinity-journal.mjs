@@ -177,8 +177,8 @@ export class ModelAffinityJournal {
   }
 
   /** Return a complete candidate ordering; unproven routes retain caller order. */
-  rank({ resourceIds, capabilities, context = this.#context, selectionId, explore = false } = {}) {
-    this.#refresh(context);
+  rank({ resourceIds, capabilities, context = this.#context, selectionId, explore = false, efforts } = {}) {
+    this.#refresh(context,efforts);
     if (!Array.isArray(resourceIds) || resourceIds.some((id) => typeof id !== "string" || !RESOURCE_ID.test(id)) || new Set(resourceIds).size !== resourceIds.length) {
       throw new Error("model affinity rank requires unique resource ids");
     }
@@ -228,12 +228,13 @@ export class ModelAffinityJournal {
     return Object.freeze(structuredClone(this.#state));
   }
 
-  #refresh(context) {
+  #refresh(context,efforts) {
     if (!this.#store) return;
     const state = fresh();
     // A bounded recent evidence window permits recovery from model/harness drift.
     for (const {data, timestamp} of effectiveQualityEvents(this.#store)) {
       if (data.context !== context) continue;
+      if (efforts && (!data.effectiveThinking || efforts.get(data.resourceId) !== data.effectiveThinking)) continue;
       if (timestamp < this.#now() - 30 * 24 * 60 * 60 * 1000) continue;
       const taskClass = capabilityClass(data.capabilities);
       const key = `${taskClass}\u0000${data.resourceId}`;

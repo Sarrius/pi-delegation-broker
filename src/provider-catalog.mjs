@@ -6,6 +6,7 @@
  * internals. The catalog source and admission policy remain controller-owned.
  */
 
+import { nativeEfforts } from "./model-thinking-policy.mjs";
 import { baseRouteProvider, cursorBillingPool, deriveModelProvenance } from "./model-provenance-policy.mjs";
 
 const TOOL_NAME = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
@@ -76,7 +77,7 @@ function validateCatalogProvider(entry, index) {
       maxTokens: model.maxTokens,
       reasoning: model.reasoning !== false,
       input: Array.isArray(model.input) ? Object.freeze([...model.input]) : Object.freeze(["text"]),
-      ...(model.thinkingLevelMap && typeof model.thinkingLevelMap === "object" ? { thinkingLevelMap: Object.freeze({ ...model.thinkingLevelMap }) } : {}),
+      efforts: nativeEfforts(model, entry.provider, model.api ?? entry.api),
     })),
   };
 }
@@ -195,6 +196,7 @@ export function catalogToBrokerRegistry(catalog, options = {}) {
           name: model.name,
           contextWindow: model.contextWindow,
           maxTokens: model.maxTokens,
+          efforts: model.efforts,
         }),
       });
     }

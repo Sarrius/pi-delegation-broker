@@ -35,7 +35,7 @@ export function composeTaskPrompt(task, contextFiles) {
 }
 
 export { rankContextFilesWithJev, makeJevContextRank, describeJevContextRank } from './jev-context-rank.mjs';
-export function learningContext(work, thinking='off') { return `routing-v3:${work?.taskClass ?? 'general'}:requested-${thinking}`; }
+export function learningContext(work, thinking='off') { return `routing-v4:${work?.taskClass ?? 'general'}:requested-${thinking}`; }
 // A persisted job is intent, not a fresh request. Legacy jobs without a mode marker were
 // submitted when an absent cap meant HARD 16k; never silently widen them on restart.
 // Input caps need their own durable migration: output-v2 jobs still had an implicit 1M input stop.

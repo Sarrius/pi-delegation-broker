@@ -127,7 +127,8 @@ export async function adviseJevActiveRoute(pi, advisor, snapshot, signal) {
     const config = normalizeJevConfig(advisor.getConfig());
     const facts = Object.create(null);
     for (const resourceId of snapshot?.resourceIds ?? []) {
-      const card=compactModelCriteria(resourceId,{history:snapshot.history});
+      const card=compactModelCriteria(resourceId,{history:snapshot.history,modelEvidence:snapshot.modelEvidence,
+        taskClass:snapshot.taskClass,capabilities:snapshot.capabilities});
       if(card)facts[card.identity]=card;
     }
     const request = makeJevActiveRouting({ ...snapshot, candidateEvidence:facts, autoEffortCeiling: config.activeAutoThinkingMax });

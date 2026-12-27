@@ -1,5 +1,7 @@
 import { activeAssignments, assignmentNotice } from "./delegation-policy.mjs";
 import { formatSessionResumeStatus } from "./session-binding-store.mjs";
+import { workflowReportNode } from "./workflow-identity.mjs";
+import { isTerminalJobStatus } from "./delegation-job-store.mjs";
 
 export const PARENT_CONTEXT_TYPE = "delegation-broker-context";
 export const PARENT_CONTEXT_MARKER = "[delegation-broker:context:v1]";
@@ -11,20 +13,32 @@ const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/;
 /** Transient per-request projection; never a stored message or child narrative. */
 export function projectParentDelegationContext({
   messages = [], ownerSessionId, jobs = [], reports = [], binding,
-  isLiveReport = () => false, jobsUnavailable = false, reportsUnavailable = false,
+  isLiveReport = () => false, isCollectedWorkflow = () => false,
+  jobsUnavailable = false, reportsUnavailable = false,
   now = Date.now(),
 } = {}) {
   const retained = messages.filter((message) => !(message?.role === "custom" && message.customType === PARENT_CONTEXT_TYPE));
   if (typeof ownerSessionId !== "string" || ownerSessionId.length === 0) return retained;
   const ownedJobs = jobs.filter((job) => job?.ownerSessionId === ownerSessionId);
-  const byId = new Map(ownedJobs.map((job) => [job.jobId, job]));
+  // Keep foreign direct keys in the index: logicalId must never shadow their owner.
+  const byId = new Map(jobs.map((job) => [job?.jobId, job]));
   const assignments = activeAssignments(ownedJobs, ownerSessionId);
-  // Node reports are dependency artifacts, not parent inbox items. Historical
-  // already-woken/legacy reports must not be re-blasted on a resumed session.
-  const unread = reports.filter((report) => TASK_ID.test(report?.taskId ?? "")
-    && byId.has(report.taskId) && report.readAt === null
-    && ["completed", "failed", "blocked", "handback"].includes(report.status)
-    && (report.wakeAt === null || isLiveReport(report.taskId)));
+  const unread = reports.filter((report) => {
+    if (!TASK_ID.test(report?.taskId ?? "") || report.readAt !== null
+      || !["completed", "failed", "blocked", "handback"].includes(report.status)) return false;
+    const direct = byId.get(report.taskId);
+    if (direct) return direct.ownerSessionId === ownerSessionId && !direct.resumePending
+      && (report.resumeCount ?? 0) === (direct.resumeCount ?? 0)
+      && (report.wakeAt === null || isLiveReport(report.taskId));
+    // A collected workflow index may itself be compacted away. Keep its unread
+    // children discoverable, never as separate wakes or as a historical inbox.
+    if (typeof report.logicalId !== "string") return false;
+    const root = byId.get(report.logicalId.split("/", 1)[0]);
+    if (root?.ownerSessionId !== ownerSessionId || root.kind !== "workflow" || root.resumePending
+      || !isTerminalJobStatus(root.status) || !isCollectedWorkflow(root.jobId, root.resumeCount ?? 0)) return false;
+    const node = workflowReportNode(root, report);
+    return node?.result?.reportTaskId === report.taskId && (node.resumeCount ?? 0) === (report.resumeCount ?? 0);
+  });
   const ownerBinding = binding?.sessionId === ownerSessionId ? binding : undefined;
   const resumeRoots = new Set(ownerBinding?.rootIds?.slice(0, MAX_ASSIGNMENTS) ?? []);
   // The shared display renderer also accepts free-form terminalReason. Hand it

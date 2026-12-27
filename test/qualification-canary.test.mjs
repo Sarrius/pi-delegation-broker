@@ -24,6 +24,18 @@ for(const wrapped of [false,true])test(`canary explains envelopes but still requ
  }finally{rmSync(root,{recursive:true,force:true});}
 });
 
+test('the exact broker clock refusal survives qualification without forwarding child prose', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'qc-clock-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const error of ['clock_regression_detected', 'clock_regression_detected private-detail']) {
+    const runner = { async run() { return { status: 'failed', error }; }, async abort() {} };
+    const check = createQualificationCanary({ runner, root, sessionsRoot: join(root, 's') });
+    assert.deepEqual(await check({ resourceId: 'anthropic/claude-sonnet-4-6' }), {
+      status: 'failed', reason: error === 'clock_regression_detected' ? error : 'fatal',
+    });
+  }
+});
+
 test("fatal qualification reports keep the original child error", async () => {
   const root = mkdtempSync(join(tmpdir(), "qc-"));
   try {

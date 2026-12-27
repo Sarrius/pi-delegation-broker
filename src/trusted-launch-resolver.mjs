@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { compileEffectiveChildCapability, createEffectiveChildCapability, deriveAllowedTools } from "./capability-compiler.mjs";
+import { BEHAVIORAL_TOOLS, compileEffectiveChildCapability, createEffectiveChildCapability, deriveAllowedTools } from "./capability-compiler.mjs";
 import { provisionBrokeredAgentDir } from "./isolated-child-config.mjs";
 import { requestBrokerIpc } from "./ipc.mjs";
 import { createLauncherAttestation } from "./launcher-attestation.mjs";
@@ -9,6 +9,7 @@ import { baseRouteProvider } from "./model-provenance-policy.mjs";
 import { qualityForModel } from "./model-quality-catalog.mjs";
 import { parseResourceModel } from "./model-selector.mjs";
 import { THINKING_LEVELS } from "./child-contract.mjs";
+import { validAutoSelection } from "./model-thinking-policy.mjs";
 
 const CHILD_ID = /^[A-Za-z0-9_-]{1,160}$/;
 const PROVIDER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -202,6 +203,11 @@ export class BrokeredLaunchResolver {
       const resourceIds = inspected.resourceIds;
       return Object.freeze({ status: "compatible_quota_unknown", reserved: false,
         budgetSufficiency: "unknown", checkedAt: Date.now(),routeDiagnostics:diagnostics(),
+        ...(inspected.thinking ? {thinking:inspected.thinking} : {}),
+        rankingBasis: inspected.selection.selection?.rankingBasis,
+        comparison: inspected.selection.selection?.comparison,
+        protocol: inspected.selection.selection?.protocol,
+        eligibleCount: inspected.selection.selection?.eligibleCount,
         resourceIds: Object.freeze(resourceIds.slice(0, 32)), candidateCount: resourceIds.length });
     }
     return Object.freeze({ status: "unavailable_now", reason: "controller route readiness could not be established",
@@ -209,10 +215,10 @@ export class BrokeredLaunchResolver {
   }
 
   async #inspectSelection(request, excludeResources, attempt, quarantine) {
-    // Refresh and select through one path for both preview and physical launch. Preview has no
-    // side effects; launch additionally quarantines routes that this exact preflight rejects.
+    // A physical launch always refreshes live. A preview may request paid alias
+    // resolution only when it is also asking for live qualification.
     if (this.#refreshProviderState !== undefined) {
-      try { await this.#refreshProviderState(); }
+      try { await this.#refreshProviderState({ probeAliases: quarantine || request.verifyLive === true }); }
       catch { return { action: "deny", reason: "controller provider snapshot unavailable" }; }
     }
     const selection = await this.#selectContract(Object.freeze({
@@ -247,18 +253,29 @@ export class BrokeredLaunchResolver {
       && selection.contract.capability.allowedResources.length > 0
       ? [...new Set(selection.contract.capability.allowedResources)]
       : [`${expected.provider}/${expected.modelId}`];
+    const automatic = selection.selection?.autoThinking;
+    if (automatic !== undefined) {
+      const requestPolicy = request.capabilityRequest;
+      const vetted = new Set(selection.tier?.resources?.filter(e => e.autoThinking === automatic
+        && validAutoSelection({...e, modelTier:selection.selection.modelTier, billingPool:e.provenance?.billingPool}, requestPolicy))
+        .map(e => e.resourceId));
+      if (!this.#routePreflight || requestPolicy?.routingThinkingMode !== 'auto'
+        || requestPolicy.routingRequestedThinking !== 'off' || !validAutoSelection(selection.selection,requestPolicy)
+        || candidates.some(id => !vetted.has(id))) return { action:'deny', reason:'invalid automatic reasoning effort' };
+    }
     if (this.#routePreflight === undefined) return { action: "ready", selection, resourceIds: candidates, routeVerified: false };
     if (attempt > ROUTE_PREFLIGHT_ROUNDS) return { action: "deny", reason: "controller route readiness could not be established" };
     const unavailable = [];
     // The caller's requested level is part of route compatibility, not just the model name.
     // The native route resolver repeats this check after leasing, guarding catalog drift.
-    const requestedThinking = THINKING_LEVELS.includes(request.capabilityRequest?.routingRequestedThinking)
+    const requestedThinking = automatic ?? (THINKING_LEVELS.includes(request.capabilityRequest?.routingRequestedThinking)
       ? request.capabilityRequest.routingRequestedThinking
-      : THINKING_LEVELS.includes(request.model?.thinkingLevel) ? request.model.thinkingLevel : undefined;
+      : THINKING_LEVELS.includes(request.model?.thinkingLevel) ? request.model.thinkingLevel : undefined);
     try {
       for (const resourceId of candidates) {
         const result = await this.#routePreflight(Object.freeze({ resourceId,
           ...(requestedThinking ? { requestedThinking } : {}),
+          ...(automatic ? {automaticThinking:true} : {}),
           ...(request.capabilityRequest?.jevActiveEffort === true ? { requireExactEffortSupport: true } : {}),
         }));
         if (!result || typeof result !== "object" || !["ready", "unavailable"].includes(result.status)) {
@@ -267,7 +284,8 @@ export class BrokeredLaunchResolver {
         if (result.status === "ready" && quarantine && this.#qualifyRoute) {
           const qualified = await this.#qualifyRoute({resourceId, thinking: requestedThinking ?? "off", signal: request.signal, fresh: true});
           if (qualified?.status !== "verified") {
-            unavailable.push({resourceId, reason: "route_not_qualified", scope: "resource"});
+            unavailable.push({ resourceId, reason: "route_not_qualified", scope: "resource",
+              qualificationFailure: qualificationFailure(qualified?.reason) });
             continue;
           }
         }
@@ -291,10 +309,11 @@ export class BrokeredLaunchResolver {
       }
       return { action: "exclude", resourceIds: unavailable.map((entry) => entry.resourceId),exclusions:unavailable };
     }
-    return { action: "ready", selection, resourceIds: candidates, routeVerified: true };
+    return { action: "ready", selection, resourceIds: candidates, routeVerified: true, thinking:requestedThinking };
   }
 
   #activeCandidates(selection) {
+    if (selection?.selection?.autoThinking) return undefined;
     const allowed = selection?.contract?.capability?.allowedResources;
     const resources = selection?.tier?.resources;
     const baselineId = selection?.selection?.resourceId;
@@ -321,6 +340,7 @@ export class BrokeredLaunchResolver {
       || this.#trackImmediateTasks || !inspected.routeVerified || request.model !== undefined
       || capability?.routingRouteMode !== "auto" || capability.routingThinkingMode !== "auto"
       || capability.routingRequestedThinking !== "off" || capability.routingBriefComplete !== true
+      || inspected.thinking !== "off"
       || capability.routingActiveBriefComplete === false
       || capability.requireModelIdentity !== undefined || capability.apexAdmission !== undefined
       || capability.jevActivePreference === true
@@ -355,7 +375,7 @@ export class BrokeredLaunchResolver {
     let advice;
     try { advice = await this.#adviseActiveRoute(Object.freeze({
       task: capability.taskDescription, taskId:inspected.selection.contract.taskId,
-      taskClass: capability.routingTaskClass ?? "general",
+      taskClass: capability.routingTaskClass ?? "general", capabilities:inspected.selection.contract.capability.required,
       resourceIds: candidates.resourceIds, baselineResourceId: candidates.baselineId,
       routeMode: "auto", thinkingMode: capability.routingThinkingMode,
       requestedThinking: capability.routingRequestedThinking,
@@ -397,6 +417,21 @@ export class BrokeredLaunchResolver {
     let queuedTaskId;
     let routeVerified = false;
     let sawCapacityContention = false;
+    let qualificationDenial;
+    // A subsequent empty candidate list describes the narrowed search, not
+    // why a compatible route failed. Preserve that distinction for the parent.
+    const exclude = (inspection) => {
+      for (const entry of inspection.exclusions) {
+        if (!excludeResources.includes(entry.resourceId)) excludeResources.push(entry.resourceId);
+        qualificationDenial ??= entry.qualificationFailure;
+      }
+    };
+    const denySelection = (reason) => {
+      if (sawCapacityContention) return { action: "deny", reason: "compatible broker capacity is temporarily busy" };
+      if (qualificationDenial && (EMPTY_SELECTION_REASONS.has(reason)
+        || reason.startsWith("no eligible route supports the requested reasoning effort "))) reason = qualificationDenial;
+      return { action: "deny", reason };
+    };
     let adviceAttempted = false;
     let activePreference;
     let activeThinking;
@@ -425,9 +460,8 @@ export class BrokeredLaunchResolver {
       let inspected = await this.#inspectSelection(selectRequest, excludeResources, attempt, true);
       if (inspected.action === "deny" || inspected.action === "exclude") {
         if (active) { resetAdvice(); continue; } // An optional hint can never strand the baseline.
-        if (inspected.action === "deny") return { action: "deny",
-          reason: sawCapacityContention ? "compatible broker capacity is temporarily busy" : inspected.reason };
-        for (const resourceId of inspected.resourceIds) if (!excludeResources.includes(resourceId)) excludeResources.push(resourceId);
+        if (inspected.action === "deny") return denySelection(inspected.reason);
+        exclude(inspected);
         continue;
       }
       if (!adviceAttempted) {
@@ -438,9 +472,9 @@ export class BrokeredLaunchResolver {
           // Jev waited before any reservation. Reinspect the whole baseline, not only its
           // suggested model; any changed candidate, policy or capability invalidates the hint.
           const fresh = await this.#inspectSelection(request, excludeResources, attempt, true);
-          if (fresh.action === "deny") return { action: "deny", reason: fresh.reason };
+          if (fresh.action === "deny") return denySelection(fresh.reason);
           if (fresh.action === "exclude") {
-            for (const resourceId of fresh.resourceIds) if (!excludeResources.includes(resourceId)) excludeResources.push(resourceId);
+            exclude(fresh);
             continue;
           }
           inspected = fresh;
@@ -510,13 +544,18 @@ export class BrokeredLaunchResolver {
           resetAdvice();
           continue;
         }
-        if (activeThinking === "low") {
+        const automatic = selection.selection?.autoThinking;
+        if (activeThinking || automatic) {
+          const resourceId = reservation.lease.resourceId;
           let effortReady = false;
-          try { effortReady = (await this.#routePreflight({ resourceId: reservation.lease.resourceId,
-            requestedThinking: "low", requireExactEffortSupport: true }))?.status === "ready"; }
+          try { effortReady = (await this.#routePreflight({ resourceId,
+            requestedThinking: activeThinking ?? automatic,
+            ...(activeThinking ? {requireExactEffortSupport:true} : {automaticThinking:true}),
+          }))?.status === "ready"; }
           catch { /* no provider dispatch on an unverified effort */ }
-          if (!effortReady || !activeAllowed() || request.signal?.aborted) {
+          if (!effortReady || (active && !activeAllowed()) || request.signal?.aborted) {
             if (!await releaseRejectedActiveLease()) return { action: "deny", reason: "broker could not release rejected active lease" };
+            if (automatic) excludeResources.push(resourceId);
             resetAdvice();
             if (request.signal?.aborted) return { action: "deny", reason: "child launch cancelled" };
             continue;
@@ -534,7 +573,7 @@ export class BrokeredLaunchResolver {
       }
       const canNarrow = reservation?.status === "denied_capacity"
         && Array.isArray(blocked) && blocked.length > 0
-        && attempt < 4
+        && attempt < ROUTE_PREFLIGHT_ROUNDS
         && blocked.some((id) => typeof id === "string" && !excludeResources.includes(id));
       if (!canNarrow) {
         return { action: "deny", reason: reservation?.status === "denied_capacity"
@@ -544,6 +583,7 @@ export class BrokeredLaunchResolver {
       for (const id of blocked) if (typeof id === "string" && !excludeResources.includes(id)) excludeResources.push(id);
     }
     const lease = reservation.lease;
+    const selectedThinking = activeThinking ?? selection.selection?.autoThinking;
     let agentDir;
     const assertLaunchLive = () => {
       if (request.signal?.aborted) throw new Error("child launch cancelled");
@@ -590,7 +630,11 @@ export class BrokeredLaunchResolver {
       const childModel = this.#controllerProxy && resolvedModel?.modelId
         ? Object.freeze({ provider: this.#controllerProxy.providerId, modelId: resolvedModel.modelId })
         : resolvedModel;
-      const baseAllowedTools = selection.contract.allowedTools ?? deriveAllowedTools(selection.contract.operationClass);
+      // The runner can narrow the work tools, never add to the controller's grant.
+      // Bind the narrowed set before producing the fingerprint, prompt and Pi loadout.
+      const baseAllowedTools = (selection.contract.allowedTools ?? deriveAllowedTools(selection.contract.operationClass))
+        .filter(name => (request.requestedTools === undefined || request.requestedTools.includes(name)
+          || name === "propose_patch") && !request.excludedTools?.includes(name));
       const delegation = recursion ? {
         mode: "read_only_canary",
         grantId: lease.leaseId,
@@ -687,7 +731,7 @@ export class BrokeredLaunchResolver {
           routeMode: request.capabilityRequest?.routingRouteMode,
           thinkingMode: request.capabilityRequest?.routingThinkingMode,
           requestedThinking: request.capabilityRequest?.routingRequestedThinking,
-          ...(activeThinking ? { appliedThinking: activeThinking } : {}),
+          ...(selectedThinking ? {appliedThinking:selectedThinking} : {}),
           taskClass: request.capabilityRequest?.routingTaskClass,
           policyGeneration: selection.selection.policyGeneration,
         }) : undefined;
@@ -707,7 +751,7 @@ export class BrokeredLaunchResolver {
             modelAnswer: activeMeta.modelAnswer, effortAnswer: activeMeta.effortAnswer,
             digest: activeMeta.digest,
           }) }) : selection.selection } : {}),
-        ...(activeThinking ? { selectedThinking: activeThinking } : {}),
+        ...(selectedThinking ? {selectedThinking} : {}),
         ...(resolvedModel?.provider && resolvedModel?.modelId
           ? { resolvedModel: Object.freeze({ provider: resolvedModel.provider, modelId: resolvedModel.modelId }) }
           : {}),
@@ -719,13 +763,14 @@ export class BrokeredLaunchResolver {
           agentDir,
           promptRules: compiled.promptRules,
           authorizationPolicy: compiled.authorizationPolicy,
-          offline: this.#offline,
+          // Proxy traffic is lease-scoped IPC. Do not let Pi fetch missing rg/fd binaries.
+          offline: this.#controllerProxy !== undefined || this.#offline,
           extensionPaths: launcherAttestation === undefined
             ? this.#extensionPaths
             : Object.freeze(launcherAttestation.extensions.map((extension) => extension.path)),
           ...(launcherAttestation === undefined ? {} : {
             launcherAttestation,
-            requiredActiveTools: ["broker_declare_action", ...(delegation ? ["broker_request_child"] : [])],
+            requiredActiveTools: Object.freeze([...capability.allowedTools, ...BEHAVIORAL_TOOLS]),
           }),
           ...(recursion ? { recursion: Object.freeze({ ...recursion.context }) } : {}),
           environment: {
@@ -767,7 +812,7 @@ export class BrokeredLaunchResolver {
                 resourceId:lease.resourceId,baselineResourceId:activeMeta?.baselineResourceId??selection.selection?.resourceId,
                 ...(activeMeta?{applied:true,digest:activeMeta.digest}:{}),
                 requestedThinking:request.capabilityRequest?.routingRequestedThinking,
-                effectiveThinking:activeThinking??request.capabilityRequest?.routingRequestedThinking,
+                effectiveThinking:selectedThinking??request.capabilityRequest?.routingRequestedThinking,
               }))).catch(()=>undefined);}catch{/* metrics cannot fail a handed child */}
             }
             return handed;
@@ -886,11 +931,11 @@ export class BrokeredLaunchResolver {
   async finalizeHandedChild(childId, result) {
     // Do not let the caller's child result influence terminal acceptance.
     const admission = this.#admissions.get(childId);
-    // Only a completed child may move its task toward verification. A failed route requeues the
-    // task instead, so the next attempt can claim the same logical work; sending a failure down
-    // the verification path would ask the verifier to judge work that was never produced.
+    // A handed non-completed attempt is finished, not a queue retry. The runner owns any
+    // subsequent physical attempt; redispatch here would reserve an orphan lease, including
+    // while the owner is answering a blocked child's question. Never mint acceptance for it.
     const succeeded = result?.status === "completed";
-    const released = await this.#releaseAdmission(childId, succeeded ? "closed_release_pending" : "release_pending");
+    const released = await this.#releaseAdmission(childId, succeeded ? "closed_release_pending" : "retired_release_pending");
     if (!admission?.queuedTaskId || released.status !== "awaiting_verification" || !this.#queuedTaskVerifier) return released;
     const verification = await this.#queuedTaskVerifier.verifyAndFinalize({
       taskId: admission.queuedTaskId,
@@ -917,7 +962,7 @@ export class BrokeredLaunchResolver {
   async reconcilePendingReleases() {
     const outcomes = [];
     for (const [childId, admission] of this.#admissions) {
-      if (admission.phase !== "release_pending" && admission.phase !== "closed_release_pending") continue;
+      if (!['release_pending', 'closed_release_pending', 'retired_release_pending'].includes(admission.phase)) continue;
       try {
         outcomes.push(Object.freeze({ childId, ...(await this.#releaseAdmission(childId, admission.phase)) }));
       } catch {
@@ -950,10 +995,13 @@ export class BrokeredLaunchResolver {
     if (admission.queuedTaskId === undefined) {
       await this.#releaseLease(admission.lease);
       result = { status: "released" };
-    } else if (pendingPhase === "release_pending") {
-      result = await this.#abandonClaimed(admission.queuedTaskId, admission.lease);
+    } else if (pendingPhase === "release_pending" || pendingPhase === 'retired_release_pending') {
+      result = await this.#abandonClaimed(admission.queuedTaskId, admission.lease, pendingPhase === 'retired_release_pending');
     } else {
       result = await this.#releaseClaimedForVerification(admission.queuedTaskId, admission.lease);
+    }
+    if (pendingPhase === 'retired_release_pending' && admission.queuedTaskId !== undefined && result?.status !== 'failed') {
+      throw new Error('controller did not confirm retirement of the closed child admission');
     }
     if (this.#admissions.get(childId) === admission) {
       this.#removeAgentDir(admission.agentDir);
@@ -975,9 +1023,9 @@ export class BrokeredLaunchResolver {
     await this.#controller("release", { leaseId: lease.leaseId, fencingToken: lease.fencingToken });
   }
 
-  async #abandonClaimed(taskId, lease) {
+  async #abandonClaimed(taskId, lease, retire = false) {
     return this.#controller("abandonClaimedTask", {
-      taskId,
+      taskId, retire,
       leaseId: lease.leaseId,
       fencingToken: lease.fencingToken,
     });
@@ -999,6 +1047,26 @@ export class BrokeredLaunchResolver {
     }
     if (existsSync(agentDir)) rmSync(agentDir, { recursive: true, force: true });
   }
+}
+
+const EMPTY_SELECTION_REASONS = new Set([
+  "no eligible route within the owner provider allowlist",
+  "no current subscription native resource serves the required capabilities",
+  "no live resource with measured or observed inventory serves the required capabilities",
+  "inherited model has no current eligible account route",
+  "explicit model pool has no current eligible route",
+]);
+
+// These codes describe readiness only. Never forward child or provider prose,
+// or turn a failed pre-admission check into an account-health decision.
+const QUALIFICATION_CODES = new Set([
+  "clock_regression_detected", "canary_answer_or_tool_mismatch", "canary_report_unreadable",
+  "canary_evidence_missing", "controller_failure", "check_cancelled_or_timed_out",
+  "route_changed_during_check", "route_state_changed", "route_not_admissible",
+  "readiness_effort_unattested", "rate_limited", "auth_fatal", "account_exhausted", "unavailable",
+]);
+function qualificationFailure(reason) {
+  return "controller route qualification failed" + (QUALIFICATION_CODES.has(reason) ? ` - ${reason}` : "");
 }
 
 function safeReason(reason) {

@@ -6,6 +6,7 @@ import { join, resolve, sep } from "node:path";
 import { activeAssignments, overlappingAssignment, storedInputCap, storedOutputCap } from "./delegation-policy.mjs";
 import { assertStoredContract } from "./child-contract.mjs";
 import { validateTeamState } from "./team.mjs";
+import { resetReportForResume } from "./report-store.mjs";
 
 const JOB_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/;
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,511}$/;
@@ -52,7 +53,7 @@ function validate(job) {
     if (job[field] !== undefined && (typeof job[field] !== "string" || job[field].length < 1 || job[field].length > max || /\0/.test(job[field]))) fail(`${field} is invalid`);
   }
   if (job.resumePrompt !== undefined && (typeof job.resumePrompt !== "string" || job.resumePrompt.length < 1 || job.resumePrompt.length > 256 * 1024 || /\0/.test(job.resumePrompt))) fail("resumePrompt is invalid");
-  for (const field of ["budgetAccountingUncertain", "shutdownReplaySafe"]) {
+  for (const field of ["budgetAccountingUncertain", "shutdownReplaySafe", "resumePending"]) {
     if (job[field] !== undefined && typeof job[field] !== "boolean") fail(`${field} is invalid`);
   }
   for (const field of ["maxInputTokens", "maxOutputTokens"]) {
@@ -70,6 +71,10 @@ function validate(job) {
     if (!Array.isArray(job.nodes) || job.nodes.length < 1 || job.nodes.length > 1000) fail("workflow nodes are invalid");
     if (!Number.isSafeInteger(job.concurrency) || job.concurrency < 1 || job.concurrency > 64) fail("workflow concurrency is invalid");
     for (const node of job.nodes) {
+      for (const field of ['startedAttempts', 'resumeCount']) if (node?.[field] !== undefined
+        && (!Number.isSafeInteger(node[field]) || node[field] < 0)) fail(`node ${field} is invalid`);
+      for (const [field, max] of [['resumePrompt', 262144], ['forkSessionFile', 4096]]) if (node?.[field] !== undefined
+        && (typeof node[field] !== 'string' || !node[field] || node[field].length > max || /\0/.test(node[field]))) fail(`node ${field} is invalid`);
       if (node?.contract === undefined) continue;
       try { assertStoredContract(node.contract); }
       catch (error) {
@@ -89,6 +94,18 @@ function validate(job) {
 function freezeJob(job) { return Object.freeze(structuredClone(job)); }
 
 export function isTerminalJobStatus(status) { return TERMINAL.has(status); }
+export function liveWorkflowOwner(job) {
+  if (job?.kind !== 'workflow' || !Number.isSafeInteger(job.executionClaim?.pid)) return false;
+  if (job.terminalReason === 'paused for controller shutdown' && job.shutdownReplaySafe === true) return false;
+  try { process.kill(job.executionClaim.pid, 0); return true; } catch (e) { return e.code !== 'ESRCH'; }
+}
+export function withWorkflowClaim(root, jobId, claim, action) {
+  return withJobLock(root, () => {
+    const job = readJob(root, jobId);
+    if (!claim || job?.executionClaim?.id !== claim.id) fail('workflow execution claim was superseded');
+    return action(job);
+  });
+}
 
 export function writeJob(root, job) {
   const serialized = validate(job);
@@ -186,7 +203,7 @@ export function markTaskAdmitted(root, jobId, now = Date.now(), { maxAttempts } 
   }, now);
 }
 
-export function resumeTaskJob(root, jobId, { message, now = Date.now(), ownerSessionId } = {}) {
+export function resumeTaskJob(root, jobId, { message, now = Date.now(), ownerSessionId, reportsRoot } = {}) {
   if (typeof message !== "string" || !message.trim() || message.length > 256 * 1024 || /\0/.test(message)) {
     fail("resume message must be bounded non-empty text");
   }
@@ -194,25 +211,35 @@ export function resumeTaskJob(root, jobId, { message, now = Date.now(), ownerSes
     const current = readJob(root, jobId);
     if (!current) fail(`job ${jobId} does not exist`);
     if (current.kind !== "task") fail("only a task job can be resumed");
-    if (current.ownerSessionId !== undefined && ownerSessionId !== current.ownerSessionId) fail("job owner session does not match");
+    if (typeof current.ownerSessionId !== "string" || !current.ownerSessionId || ownerSessionId !== current.ownerSessionId) fail("job owner session does not match");
     if (!["blocked", "completed", "handback"].includes(current.status)) {
       fail(`task cannot be resumed from status ${current.status}`);
     }
     if (typeof current.sessionFile !== "string" || !current.sessionFile) {
       fail("task has no persisted child sessionFile to fork from");
     }
+    if (current.deadlineAt !== undefined && now >= current.deadlineAt) fail("task deadline has expired");
+    const maxAttempts = Math.min(current.contract?.work?.maxAttempts ?? 3, current.recursion?.maxAttempts ?? 32);
+    if (!Number.isSafeInteger(current.startedAttempts) || current.startedAttempts >= maxAttempts) fail("task physical-attempt budget is exhausted or unknown");
+    // A settled run's usage does not prove every failed stream's reservation was accounted.
+    // As with interrupted capped recovery, never replenish an uncertain cumulative cap.
+    if (current.budgetAccountingUncertain || storedInputCap(current) !== undefined || storedOutputCap(current) !== undefined) {
+      fail("capped task budget cannot safely be replenished on resume");
+    }
     const assignments = activeAssignments(listJobs(root), current.ownerSessionId).filter((a) => a.id !== jobId);
     const conflict = overlappingAssignment(current.contract?.work, assignments);
     if (conflict) fail(`work is already owned by ${conflict.id}`);
-    return updateJobLocked(root, jobId, (job) => {
+    const resumed = updateJobLocked(root, jobId, (job) => {
       const next = {
         ...job,
         status: "submitted",
         forkSessionFile: job.sessionFile,
         resumePrompt: message.trim(),
         resumeCount: (job.resumeCount ?? 0) + 1,
-        startedAttempts: 0,
+        resumePending: true,
       };
+      delete next.startedAt;
+      delete next.admittedAt;
       delete next.completedAt;
       delete next.terminalReason;
       delete next.question;
@@ -220,7 +247,21 @@ export function resumeTaskJob(root, jobId, { message, now = Date.now(), ownerSes
       delete next.recoveredFromReport;
       return next;
     }, now);
+    return reportsRoot ? finishTaskResumeLocked(root, reportsRoot, jobId, now) : resumed;
   });
+}
+
+// Durable resume intent is committed before report rotation. A crash at any point leaves
+// resumePending set; recovery finishes this idempotent phase before dispatch/reconciliation.
+function finishTaskResumeLocked(root, reportsRoot, jobId, now) {
+  const current = readJob(root, jobId);
+  if (!current?.resumePending) return current;
+  resetReportForResume(reportsRoot, jobId, { resumeCount: current.resumeCount });
+  return updateJobLocked(root, jobId, job => ({ ...job, resumePending: false }), now);
+}
+
+export function finishTaskResume(root, reportsRoot, jobId, now = Date.now()) {
+  return withJobLock(root, () => finishTaskResumeLocked(root, reportsRoot, jobId, now));
 }
 
 export function requestJobCancellation(root, jobId, now = Date.now(), ownerSessionId) {
@@ -236,13 +277,15 @@ export function requestJobCancellation(root, jobId, now = Date.now(), ownerSessi
  * started, not that the old process still owns it. Read-only work is requeued; an outstanding
  * cancellation is settled rather than relaunched.
  */
-export function recoverJobs(root, now = Date.now(), { ownerSessionId } = {}) {
+export function recoverJobs(root, now = Date.now(), { ownerSessionId, excludeJobIds = [] } = {}) {
   if (ownerSessionId !== undefined && (typeof ownerSessionId !== "string" || !SESSION_ID.test(ownerSessionId))) fail("ownerSessionId is invalid");
   const recovered = [];
   for (const current of listJobs(root)) {
     if (ownerSessionId !== undefined && current.ownerSessionId !== ownerSessionId) continue;
-    if (TERMINAL.has(current.status)) continue;
+    if (excludeJobIds.includes(current.jobId)) continue;
+    if (TERMINAL.has(current.status) || liveWorkflowOwner(current)) continue;
     const next = updateJob(root, current.jobId, (job) => {
+      if (TERMINAL.has(job.status) || liveWorkflowOwner(job)) return job;
       if (job.status === "cancellation_requested") {
         return { ...job, status: "cancelled", completedAt: now, terminalReason: "cancelled during controller restart" };
       }

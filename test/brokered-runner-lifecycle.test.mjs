@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -87,6 +87,34 @@ test("every attempt is tracked while its lease lives, but only a completed one i
     ]);
     assert.deepEqual(healthy, ["provider/model-2"], "a completed child must rehabilitate the route it proved live");
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('task-selected native effort reaches the actual child spec only on an auto contract',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'runner-task-effort-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const launches=[];
+  let level='high',comparison='model_only';
+  const resolver={async resolve(){return {action:'allow',selectedThinking:level,
+    selection:{autoThinking:level,comparison,protocol:'0123456789abcdef',modelTier:'frontier',billingPool:'native_subscription'},
+    resource:{id:'openai-codex/gpt-77'},resolvedModel:{provider:'openai-codex',modelId:'gpt-77'},
+    childModel:{provider:'broker-proxy',modelId:'gpt-77'},
+    policy:{policyId:'auto-high',agentDir:root,environment:{},async onChildSessionOpened(){},
+      async onBeforeChildAbandoned(){},async onChildSessionClosed(){return {status:'released'};}}};}};
+  const spawnChild=async({spec})=>{launches.push(spec.thinkingLevel);return {resolved:{...MODEL,thinkingLevel:spec.thinkingLevel},
+    session:{usage:{input:1,output:1},latestAssistantMessage:{stopReason:'stop',content:[{type:'text',text:'done'}]},
+      async prompt(){},async dispose(){}}};};
+  const runner=new BrokeredChildRunner({resolver,sessionsRoot:join(root,'sessions'),spawnChild});
+  const run=(mode,tier='standard')=>runner.run({childId:'task-'+mode+'-'+tier+'-'+level,promptDigest:'a'.repeat(64),cwd:root,prompt:'read',thinkingLevel:'off',
+    capabilityRequest:{modelTier:tier,routingRouteMode:'auto',routingThinkingMode:mode,routingRequestedThinking:'off'},maxAttempts:1});
+  const result=await run('auto');
+  assert.equal(result.status,'completed');assert.equal(result.requestedThinking,'off');
+  assert.equal(result.resolved.thinkingLevel,'high');
+  assert.equal((await run('off')).status,'failed');assert.equal((await run('inherit')).status,'failed');
+  level='max';
+  assert.equal((await run('auto','frontier')).status,'failed','a model-only measurement cannot raise effort to max');
+  comparison='model_effort';
+  assert.equal((await run('auto')).status,'failed','no extended automatic effort on standard');
+  assert.equal((await run('auto','frontier')).status,'completed');
+  assert.deepEqual(launches,['high','max']);
 });
 
 test("controller-selected active low reaches the child while an explicit high request cannot be overridden",async()=>{
@@ -669,6 +697,42 @@ test("requested effort and role framing reach the child without widening its aut
     // Skills are guidance passed through to spawn; they do not become a tool grant.
     assert.equal(launched.spec.skills.length, 1);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("absolute attempt deadline preserves partial work without cooling or retrying a progressing route", async t => {
+  const root = mkdtempSync(join(tmpdir(), "runner-attempt-deadline-"));
+  const sessionDir = join(root, "sessions", "timed-task", "sessions");
+  mkdirSync(sessionDir, { recursive: true });
+  writeFileSync(join(sessionDir, "partial-test.jsonl"), JSON.stringify({ type: "text_delta", text: "partial 429 note" }));
+  t.after(() => rmSync(root, {recursive:true,force:true}));
+  const actions = [];
+  const resolver = {
+    async resolve() {
+      actions.push("resolve");
+      if (actions.length > 1) return {action:"deny",reason:"inherited model has no current eligible account route"};
+      return {action:"allow",resource:{id:"broker-fake/lease-fake"},resolvedModel:MODEL, policy:{
+        policyId:"lease",agentDir:root,environment:{},async onChildSessionOpened(){},async onBeforeChildAbandoned(){},
+        async onChildSessionClosed(){actions.push("release");return {status:"released"};},
+      }};
+    },
+    async reportProviderUnavailable(){actions.push("cooldown");},
+  };
+  const spawnChild = async () => ({resolved:MODEL,session:{
+    usage:{input:17,output:3},sessionFile:join(root,"partial.jsonl"),
+    subscribe(fn){const timer=setInterval(()=>fn({type:"tool_execution_update"}),100);return ()=>clearInterval(timer);},
+    async prompt(){return new Promise(()=>{});},async abort(){actions.push("abort");},async dispose(){},
+  }});
+  const runner = new BrokeredChildRunner({resolver,sessionsRoot:join(root,"sessions"),spawnChild,
+    noProgressTimeoutMs:1_000,attemptMaxRunMs:1_200});
+  const result = await runner.run({childId:"timed-task",promptDigest:"a".repeat(64),model:MODEL,cwd:root,prompt:"review",maxAttempts:3});
+  assert.equal(result.status,"failed");
+  assert.match(result.error,/controller attempt deadline exceeded after 1200ms/);
+  assert.deepEqual(result.route.map(h=>h.outcome),["controller_failure"]);
+  assert.equal(result.sessionFile,join(root,"partial.jsonl"));
+  assert.equal(result.text,"partial 429 note");
+  assert.equal(result.verification,undefined);
+  assert.equal(result.usage.output,3);
+  assert.deepEqual(actions,["resolve","abort","release"]);
 });
 
 test("no-progress deadline aborts a silent route and reports it failover-eligible", async () => {

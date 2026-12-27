@@ -110,6 +110,26 @@ test("dynamic provider watcher reloads broker registry when catalog changes", as
   }
 });
 
+test('unchanged route IDs can acquire vision and lose an effort after a native refresh', async () => {
+  const root=mkdtempSync(join(tmpdir(),'watch-options-'));
+  const model={provider:'deepseek',id:'deepseek-flash',thinkingLevelMap:{low:'low',high:'high'},reasoning:true};
+  const readCatalog=()=>modelRegistryToProviderCatalog([model]);
+  const broker=new SqliteLeaseBroker({path:join(root,'b.sqlite'),registry:catalogToBrokerRegistry(readCatalog())});
+  const watcher=new DynamicProviderWatcher({agentDir:root,broker,readCatalog});
+  try {
+    const route=()=>watcher.currentRegistry().resources['deepseek/deepseek-flash'];
+    await watcher.refresh();
+    assert.deepEqual(route().catalog.efforts.automatic,['low','high']);
+    model.thinkingLevelMap.low=null;
+    assert.equal((await watcher.refresh()).status,'reloaded');
+    assert.deepEqual(route().catalog.efforts.automatic,['high']);
+    model.input=['text','image'];
+    assert.equal((await watcher.refresh()).status,'reloaded');
+    assert.ok(watcher.currentRegistry().profiles[route().profile].supports.includes('vision_input'));
+    assert.equal((await watcher.refresh()).status,'unchanged');
+  } finally {watcher.stop();broker.close();rmSync(root,{recursive:true,force:true});}
+});
+
 test("dynamic provider watcher applies recovered accounts while another account has a live lease", async () => {
   const root = mkdtempSync(join(tmpdir(), "dpw-live-update-"));
   const agentDir = join(root, "agent");

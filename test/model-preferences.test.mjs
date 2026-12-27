@@ -9,6 +9,7 @@ import {
   DEFAULT_MODEL_PREFERENCES,
   addModelPreference,
   loadModelPreferences,
+  loadRoutingPreferences,
   normalizeModelPreferences,
   preferenceMatches,
   removeModelPreference,
@@ -104,6 +105,23 @@ test("policy mutations merge provider routes and remove only what the user names
   const removed = removeModelPreference(partial, { tier: "standard", model: "glm-5.3" });
   assert.deepEqual(removed.tiers.standard, []);
   assert.throws(() => addModelPreference(seeded, { tier: "not-a-tier", model: "glm-5.3", via: ["zai"] }), /tier/);
+});
+
+test("owner provider ceiling is independent of tier edits and rejects invalid configuration", t => {
+  const dir = mkdtempSync(join(tmpdir(), "provider-ceiling-"));
+  t.after(() => rmSync(dir, {recursive:true,force:true}));
+  const path = join(dir, "preferences.json"), ceiling = join(dir, "allowed-providers.json");
+  assert.deepEqual(loadRoutingPreferences(path), DEFAULT_MODEL_PREFERENCES);
+  for (const bad of ['[', 'null', '{}', '[]', '["deepseek*"]', '["deepseek",1]', '["deepseek/other"]']) {
+    writeFileSync(ceiling, bad);
+    assert.throws(() => loadRoutingPreferences(path), /invalid allowed-providers/);
+  }
+  writeFileSync(ceiling, '["deepseek","deepseek"]');
+  const prefs = addModelPreference(loadModelPreferences(path), {tier:"standard", model:"glm-5.3", via:["zai"]});
+  writeModelPreferences(path, prefs);
+  assert.deepEqual(loadModelPreferences(path), prefs);
+  assert.deepEqual(loadRoutingPreferences(path).allowedProviders, ["deepseek"]);
+  assert.equal(select(loadRoutingPreferences(path), {modelTier:"standard"}).action, "deny");
 });
 
 test("the exact legacy shipped seed migrates to strict automatic mode", () => {

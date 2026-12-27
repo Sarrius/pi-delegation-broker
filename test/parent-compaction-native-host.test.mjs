@@ -10,12 +10,17 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function textOf(content) { return typeof content === "string" ? content : (content ?? []).filter((b) => b?.type === "text").map((b) => b.text).join("\n"); }
 
 async function runScenario(t, scenario) {
+  const account = process.env.PI_COMPACTION_TEST_MULTI_ACCOUNT;
+  if (account) assert.ok(isAbsolute(account) && existsSync(account), "supply an explicit Multi Account fixture extension");
   const home = mkdtempSync("/tmp/pibc-");
   const agent = join(home, ".pi", "agent"), resultPath = join(home, "result.json");
   const state = join(agent, "delegation-broker");
   mkdirSync(agent, { recursive: true, mode: 0o700 });
   for (const [name, value] of Object.entries({
-    "auth.json": { anthropic: { type: "api_key", key: "fixture-native" } },
+    ...(account ? { "provider-failover.json": { enabled: true, childProxy: false, showUsage: false, autoDiscoverModels: false,
+      debugLog: true, contextGuard: false, includeCursor: false, followLastSuccessfulModel: false, continueAfterCompaction: true } } : {}),
+    "auth.json": { ...(account ? { "compaction-parent": { type: "api_key", key: "fixture-only" } } : {}),
+      anthropic: { type: "api_key", key: "fixture-native" } },
     "settings.json": { packages: [], quietStartup: true, defaultProjectTrust: "always", defaultProvider: "compaction-parent", defaultModel: "parent", defaultThinkingLevel: "off", retry: { enabled: false }, compaction: { enabled: true, reserveTokens: 1024, keepRecentTokens: 64, timeoutMs: 30_000 } },
     "models-store.json": {}, "models.json": { providers: {} },
   })) writeFileSync(join(agent, name), JSON.stringify(value), { mode: 0o600 });
@@ -27,7 +32,7 @@ async function runScenario(t, scenario) {
   const child = spawn(piBin, [
     "--mode", "rpc", "--offline", "--no-session", "--no-extensions", "--no-context-files", "--no-skills",
     "--thinking", "off", "--provider", "compaction-parent", "--model", "parent",
-    "-e", HOST, "-e", BROKER,
+    ...(account ? ["-e", account] : []), "-e", HOST, "-e", BROKER,
   ], { cwd: home, detached: true, stdio: ["pipe", "pipe", "pipe"], env: {
     PATH: hostPath, HOME: home, TMPDIR: home, LANG: process.env.LANG ?? "en_US.UTF-8",
     TERM: "dumb", PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_NO_LOCAL_LLM: "1",
@@ -71,7 +76,8 @@ async function runScenario(t, scenario) {
     }
   }
   send("initial", { type: "prompt", message: `ORIGINAL_OWNER_GOAL: run the offline delegation compaction canary.\n${"old-context ".repeat(500)}` });
-  if (!["automatic", "new-owner", "overflow-active"].includes(scenario)) {
+  const midTurn = scenario === "threshold-workflow";
+  if (!midTurn && !["automatic", "new-owner", "overflow-active"].includes(scenario)) {
     await until(() => settled > 0 && assistant.some((value) => value.includes("COMPACTION_PARENT_WAITING")), "initial owner run must settle while the child remains live");
     send("manual-compact", { type: "compact" });
   }
@@ -83,18 +89,44 @@ async function runScenario(t, scenario) {
   await until(() => doneSequence > 0 && settledSequence > doneSequence, "automatic report collection and final settlement after compaction");
   await delay(400); // A late duplicate wake remains observable while the host stays alive.
   const result = evidence();
+  if (account) {
+    const log = readFileSync(join(agent, "provider-failover-debug.log"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.ok(log.some(e => e.kind === "compaction_start"), "Multi Account must actually participate");
+    if (scenario === "automatic") assert.ok(log.some(e => e.kind === "compaction_continue_skipped" && e.reason === "broker report wake pending"));
+    assert.equal(log.some(e => e.kind === "compaction_continue"), false, "a second generic nudge can replay delegated work");
+  }
   assert.equal(result.providerErrors.length, 0, JSON.stringify(result));
   assert.equal(events.filter((event) => event.type === "extension_error").length, 0, JSON.stringify(events));
-  assert.equal(result.childRequests, 1, "compaction cannot relaunch or retry the original child");
+  assert.equal(result.childRequests, midTurn ? 2 : 1, "compaction cannot relaunch or retry the original child");
   assert.equal(result.childAborts, 0, "parent compaction cannot abort the independently owned child");
-  assert.equal(new Set(result.childSessionIds).size, 1);
-  if (scenario !== "workflow") assert.equal(result.childSessionIds[0], result.taskId, "the same original leased child owns the only provider request");
-  assert.equal(result.compactions, 1);
-  assert.equal(result.compactionBusy, true);
-  assert.equal(wakeCount, 1, "exactly one hidden lifecycle wake must be consumed");
-  assert.ok(wakeSequence > compactEndSequence && compactEndSequence > 0);
-  assert.ok(collectSequence > wakeSequence);
-  assert.equal(result.collected, 1);
+  assert.equal(new Set(result.childSessionIds).size, midTurn ? 2 : 1);
+  if (!midTurn && scenario !== "workflow") assert.equal(result.childSessionIds[0], result.taskId, "the same original leased child owns the only provider request");
+  assert.equal(result.compactions, midTurn ? 2 : 1);
+  assert.equal(result.compactionBusy, true, "supported Pi host must remain busy during compaction");
+  assert.equal(events.filter(event => event.type === "compaction_start").length, midTurn ? 2 : 1);
+  if (scenario !== "overflow-active") assert.equal(result.reportDuringCompaction, true);
+  if (midTurn) {
+    assert.equal(wakeCount, 0, "an already collected result must not spawn another turn");
+    assert.equal(result.ownerStarts, 1);
+    assert.equal(result.saved, 2);
+    assert.equal(result.activeContextRecovered, true);
+    assert.equal(result.ownershipStillBlocked, true);
+    assert.equal(result.collected, 3);
+    assert.ok(collectSequence > compactEndSequence && compactEndSequence > 0);
+    for (const [i, node] of result.afterJob.nodes.entries()) {
+      assert.equal(node.state, "completed");
+      assert.deepEqual(node.contract, result.beforeJob.nodes[i].contract);
+      assert.equal(node.startedAttempts, 1);
+      const childReport = JSON.parse(readFileSync(join(state, "reports", node.result.reportTaskId + ".json"), "utf8"));
+      assert.equal(childReport.verificationStatus, "accepted");
+      assert.ok(Number.isSafeInteger(childReport.readAt));
+    }
+  } else {
+    assert.equal(wakeCount, 1, "exactly one hidden lifecycle wake must be consumed");
+    assert.ok(wakeSequence > compactEndSequence && compactEndSequence > 0);
+    assert.ok(collectSequence > wakeSequence);
+    assert.equal(result.collected, 1);
+  }
   assert.deepEqual(result.afterJob.contract, result.beforeJob.contract);
   assert.equal(result.afterJob.task, result.beforeJob.task);
   assert.equal(result.afterJob.admittedAt, result.beforeJob.admittedAt);
@@ -125,9 +157,9 @@ async function runScenario(t, scenario) {
   }
   const report = JSON.parse(readFileSync(join(state, "reports", `${result.taskId}.json`), "utf8"));
   assert.equal(report.status, "completed");
-  assert.ok(Number.isSafeInteger(report.wakeAt), "actual message_start must durably acknowledge wake consumption");
+  if (!midTurn) assert.ok(Number.isSafeInteger(report.wakeAt), "actual message_start must durably acknowledge wake consumption");
   assert.ok(Number.isSafeInteger(report.readAt), "collection must durably mark the original report read");
-  if (scenario !== "workflow") assert.equal(report.verificationStatus, "accepted");
+  if (!midTurn && scenario !== "workflow") assert.equal(report.verificationStatus, "accepted");
   send("entries", { type: "get_entries" });
   await until(() => responses.has("entries"), "session entries");
   assert.equal(responses.get("entries").data.entries.filter((entry) => entry.type === "custom_message" && entry.customType === "delegation-broker-context").length, 0, "per-request projections must never grow persistent history");
@@ -137,7 +169,7 @@ async function runScenario(t, scenario) {
 }
 
 test("fresh installed Pi: independently owned children and parent recovery survive native compaction", { timeout: 360_000 }, async (t) => {
-  const scenarios = ["manual", "failure", "abort", "automatic", "new-owner", "overflow-active", "workflow"];
+  const scenarios = ["manual", "failure", "abort", "automatic", "new-owner", "overflow-active", "workflow", "threshold-workflow"];
   const selected = process.env.COMPACTION_TEST_SCENARIO;
   assert.ok(!selected || scenarios.includes(selected), "unknown targeted compaction scenario");
   for (const scenario of selected ? [selected] : scenarios) {

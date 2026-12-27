@@ -90,6 +90,19 @@ test("after a skipped continuation, the following genuine prompt still gets the 
   assert.match(next.systemPrompt, /just-settled/);
 });
 
+test("system fallback carries bounded controller facts only; explicit collection keeps the original", () => {
+  const reports = ["completed", "failed", "blocked", "handback"].map((status, index) => Object.freeze({
+    taskId: "job-" + index, status, error: "error marker", question: "question marker",
+    handbackReason: "handback marker", text: "child marker", task: "task marker",
+  }));
+  const planned = planUnreadNotice({ unread: reports, prompt: "owner", systemPrompt: "base" });
+  assert.equal(planned.inject, true);
+  assert.deepEqual(planned.systemPrompt.split("\n").slice(-4), reports.map(r => r.taskId + ": " + r.status));
+  assert.doesNotMatch(planned.systemPrompt, /marker/);
+  assert.equal(reports[2].question, "question marker");
+  assert.match(formatUnreadNotice(reports), /question marker/, "explicit detail renderer is not the system channel");
+});
+
 test("notice wording refuses to impersonate the user request", () => {
   const text = formatUnreadNotice([report("delegate-a-1")]);
   assert.match(text, /NOT the user task/);

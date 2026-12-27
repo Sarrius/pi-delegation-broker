@@ -44,6 +44,24 @@ function fixture() {
   };
 }
 
+test("a pending broker wake takes precedence over a generic post-compaction nudge only until consumption", async () => {
+  const f = fixture();
+  assert.equal(f.coordinator.hasPendingWake(), false);
+  f.enqueue("report");
+  await f.tick();
+  assert.equal(f.coordinator.hasPendingWake(), true);
+  assert.deepEqual(f.claims, []);
+  f.coordinator.retirePending("report", 1);
+  assert.equal(f.coordinator.hasPendingWake(), true, "a different generation cannot retire this wake");
+  f.coordinator.retirePending("report", 0);
+  assert.equal(f.coordinator.hasPendingWake(), false);
+  f.enqueue("another");
+  f.idle(true);
+  await f.tick();
+  assert.equal(f.coordinator.hasPendingWake(), false);
+  assert.deepEqual(f.claims, ["another"]);
+});
+
 test("a report deferred during standalone compaction wakes after real idle without another lifecycle event", async () => {
   const f = fixture();
   f.enqueue("manual-compact-result");

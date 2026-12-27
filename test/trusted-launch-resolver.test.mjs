@@ -64,6 +64,27 @@ function resolverFor(supervisor, root, selectContract, launcherAttestationConfig
 
 function gate() { let open; const promise=new Promise(resolve=>{open=resolve;}); return {promise,open}; }
 
+test('exhausted selection preserves a bounded qualification cause, not a false catalog diagnosis', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'br-cause-')), supervisor = signedSupervisor(root);
+  t.after(async () => { await supervisor.stop(); rmSync(root, { recursive: true, force: true }); });
+  await supervisor.start();
+  for (const cause of ['clock_regression_detected', 'canary_answer_or_tool_mismatch', 'private_path', 'a private provider response']) {
+    const resolver = new BrokeredLaunchResolver({
+      socketPath: supervisor.socketPath, controllerToken: supervisor.controllerToken,
+      agentRoot: join(root, 'children'), extensionPaths: [EXTENSION_PATH], offline: true,
+      selectContract: input => input.capabilityRequest?.excludeResources?.includes('R1')
+        ? { action: 'deny', reason: 'no current subscription native resource serves the required capabilities' }
+        : { expectedModel: MODEL, contract: fixtureContract({ capability: { ...fixtureContract().capability, allowedResources: ['R1'] } }) },
+      routePreflight: async () => ({ status: 'ready' }),
+      qualifyRoute: async () => ({ status: 'failed', reason: cause }),
+    });
+    const rejected = await resolver.resolve(request('unqualified'));
+    assert.deepEqual(rejected, { action: 'deny', reason: cause.includes('private')
+      ? 'controller route qualification failed' : `controller route qualification failed - ${cause}` });
+    assert.equal(supervisor.auditSnapshot().leases.length, 0);
+  }
+});
+
 test('cold qualification is enforced before the first real lease and cannot be bypassed by caller data',async()=>{
  const root=mkdtempSync(join(tmpdir(),'br-qualified-')),supervisor=signedSupervisor(root);let checks=0,ready=false;
  try {
@@ -790,7 +811,8 @@ test("resolver adds a pinned final-extension attestation when controller configu
     const decision = await resolver.resolve(request("child_attested"));
     assert.equal(decision.action, "allow");
     assert.equal(decision.policy.launcherAttestation.capabilityFingerprint, decision.policy.authorizationPolicy.capabilityFingerprint);
-    assert.deepEqual(decision.policy.requiredActiveTools, ["broker_declare_action"]);
+    const controls = ["broker_declare_action", "broker_checkpoint", "broker_report"];
+    assert.deepEqual(decision.policy.requiredActiveTools, ["read", "grep", "ls", "find", ...controls]);
     assert.equal(decision.policy.launcherAttestation.extensions.at(-1).path, decision.policy.launcherAttestation.behavioralExtension.path);
     await decision.policy.onBeforeChildAbandoned("test_cleanup");
   } finally {
@@ -947,6 +969,27 @@ test("a failing provisionChildAuth denies the launch, frees the lease, and remov
     await supervisor.stop();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('handed non-completed children retire their tracked admission without queued redispatch', async () => {
+  const root=mkdtempSync(join(tmpdir(),'br-retire-'));
+  const supervisor=signedSupervisor(root,fixtureRegistry(),undefined,60000);
+  try {
+    await supervisor.start();
+    for(const status of ['blocked','handback','failed','aborted']) {
+      const contract=fixtureContract({taskId:`retire-${status}`});
+      const resolver=resolverFor(supervisor,root,()=>({expectedModel:MODEL,contract}));
+      const decision=await resolver.resolve(request(`child-${status}`));
+      assert.equal(decision.action,'allow');await decision.policy.onChildSessionOpened();
+      assert.equal((await decision.policy.trackForVerification()).status,'tracked');
+      await decision.policy.onChildSessionClosed({status});
+      const dispatched=await requestBrokerIpc({socketPath:supervisor.socketPath,authorization:supervisor.controllerToken,method:'dispatchPending'});
+      assert.deepEqual(dispatched,[],`${status} must not reserve an orphan lease`);
+      assert.equal(supervisor.auditSnapshot().leases.length,0);
+      assert.equal(supervisor.auditSnapshot().pendingTasks.at(-1).state,'failed');
+      assert.equal(resolver.admissions().length,0);
+    }
+  } finally {await supervisor.stop().catch(()=>undefined);rmSync(root,{recursive:true,force:true});}
 });
 
 test("observe launch lease keeps metered input against a hard catalog resource", async () => {

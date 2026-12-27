@@ -92,6 +92,27 @@ test("separate Node processes cannot oversubscribe the same SQLite capacity grou
   }
 });
 
+test("a sibling can commit between IPC receipt and the shared database lock without a clock regression", () => withBroker((first, path) => {
+  let wall = 1_002;
+  const second = new SqliteLeaseBroker({ path, registry: fixtureRegistry(), transactionClock: () => wall });
+  try {
+    const receivedAt = 1_000;
+    first.markHealthy("R1", 1_001);
+    const lease = leased(second, fixtureContract({ taskId: "delayed-ipc", leaseTtlMs: 1_000 }), receivedAt);
+    assert.equal(lease.expiresAt, 2_002);
+    const issued = second.issueLeaseCapability(lease.leaseId, lease.fencingToken, receivedAt);
+    assert.equal(issued.status, "issued");
+    assert.equal(second.leaseForCapability(issued.capability, receivedAt).status, "authorized");
+    wall = 1_001;
+    assert.throws(() => second.heartbeat(lease.leaseId, lease.fencingToken, receivedAt), /clock_regression_detected/);
+    wall = 2_002;
+    assert.equal(second.heartbeat(lease.leaseId, lease.fencingToken, 1_999).status, "denied_lease");
+    assert.equal(second.leaseForCapability(issued.capability, 1_999).status, "denied_capability");
+    assert.deepEqual(second.expire(1_999), [lease.leaseId]);
+    assert.deepEqual(first.leases(), []);
+  } finally { second.close(); }
+}));
+
 test("backward wall-clock steps fail closed instead of extending an old capability", () => withBroker((broker) => {
   const lease = leased(broker, fixtureContract({ taskId: "clock-regression" }), 1_000);
   const issued = broker.issueLeaseCapability(lease.leaseId, lease.fencingToken, 1_001);
@@ -993,6 +1014,22 @@ test("a controller with no receipt authority says so instead of denying opaquely
   }, 1_000);
   assert.equal(denied.status, "denied_verification");
   assert.equal(denied.reason, "no_receipt_authority");
+}));
+
+test('only an explicitly retired no-result task can rebind after terminal settlement', () => withBroker(broker => {
+  const contract=fixtureContract({taskId:'retired-retry'});
+  const first=broker.reserve(contract,1000).lease;
+  broker.trackLeasedTask(contract,first.leaseId,first.fencingToken,1001);
+  assert.equal(broker.abandonClaimedTask(contract.taskId,first.leaseId,first.fencingToken+1,1002,true).status,'denied_policy');
+  assert.equal(broker.abandonClaimedTask(contract.taskId,first.leaseId,first.fencingToken,1003,true).status,'failed');
+  assert.equal(broker.abandonClaimedTask(contract.taskId,first.leaseId,first.fencingToken,1004,true).status,'failed','lost-response retirement retry is idempotent');
+  assert.deepEqual(broker.dispatchPending(1005),[]);
+  const next=broker.reserve(contract,1006).lease;
+  assert.equal(broker.trackLeasedTask(contract,next.leaseId,next.fencingToken,1007).status,'tracked');
+  broker.abandonClaimedTask(contract.taskId,next.leaseId,next.fencingToken,1008);
+  broker.finishPending(contract.taskId,'failed',1009);
+  const final=broker.reserve(contract,1010).lease;
+  assert.equal(broker.trackLeasedTask(contract,final.leaseId,final.fencingToken,1011).status,'denied_policy','an old retirement event cannot reopen a newer terminal failure');
 }));
 
 test("a failed child that releases its own lease leaves the task requeueable for the next route", () => withBroker((broker) => {
