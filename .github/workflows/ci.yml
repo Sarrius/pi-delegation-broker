@@ -27,6 +27,8 @@ jobs:
       - run: npm run release:check
       - name: Offline Pi proxy and RPC integration
         env:
+          # Short private mkdtemp paths keep Unix sockets portable on macOS.
+          TMPDIR: /tmp
           LIVE_PROXY_TEST: "1"
           LIVE_EXTENSION_TEST: "1"
           PI_OFFLINE: "1"
