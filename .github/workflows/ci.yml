@@ -30,5 +30,5 @@ jobs:
           LIVE_PROXY_TEST: "1"
           LIVE_EXTENSION_TEST: "1"
           PI_OFFLINE: "1"
-        run: node --test --test-concurrency=1 test/controller-proxy-child.test.mjs test/extension-rpc.test.mjs
+        run: PATH="$PWD/node_modules/.bin:$PATH" node --test --test-concurrency=1 test/controller-proxy-child.test.mjs test/extension-rpc.test.mjs
       - run: git diff --check

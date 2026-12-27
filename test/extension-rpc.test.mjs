@@ -3,10 +3,12 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-const ROOT = new URL("..", import.meta.url).pathname;
-const EXTENSION = new URL("../extensions/pi-delegation-broker.ts", import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const EXTENSION = join(ROOT, "extensions", "pi-delegation-broker.ts");
+const PI = join(ROOT, "node_modules", ".bin", "pi");
 
 function writeJson(path, value) {
   writeFileSync(path, `${JSON.stringify(value)}\n`, { mode: 0o600 });
@@ -65,9 +67,12 @@ async function rpcCommand(process, id, message) {
 test("live extension RPC: models and validated tier commands work without model/provider calls", { skip: !process.env.LIVE_EXTENSION_TEST }, async () => {
   const home = mkdtempSync(join(tmpdir(), "broker-extension-rpc-"));
   syntheticAgent(home);
-  const child = spawn("pi", ["--mode", "rpc", "--no-session", "-ne", "-e", EXTENSION], {
+  const child = spawn(PI, ["--mode", "rpc", "--no-session", "-ne", "-e", EXTENSION], {
     cwd: ROOT,
-    env: { ...process.env, HOME: home },
+    env: {
+      PATH: process.env.PATH, HOME: home, TMPDIR: home, PI_OFFLINE: "1",
+      PI_CODING_AGENT_DIR: join(home, ".pi", "agent"),
+    },
     stdio: ["pipe", "pipe", "pipe"],
   });
   child.stdin.setDefaultEncoding("utf8");
