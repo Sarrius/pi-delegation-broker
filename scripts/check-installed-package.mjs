@@ -8,13 +8,17 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";
 const temp = mkdtempSync(join(tmpdir(), "pi-broker-install-check-"));
 try {
-  const packed = JSON.parse(execFileSync(npm, ["pack", "--json", "--pack-destination", temp], {
+  // A publish dry run passes npm_config_dry_run to prepublishOnly. Only these
+  // two local operations need real files; leave the parent publish untouched.
+  const packed = JSON.parse(execFileSync(npm, ["pack", "--dry-run=false", "--ignore-scripts", "--json", "--pack-destination", temp], {
     cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
   }));
   const filename = packed?.[0]?.filename;
-  if (typeof filename !== "string" || !filename.endsWith(".tgz")) throw new Error("npm pack did not produce one tarball");
+  if (typeof filename !== "string" || !filename.endsWith(".tgz") || !existsSync(join(temp, filename))) {
+    throw new Error("npm pack did not write the install-check tarball");
+  }
   writeFileSync(join(temp, "package.json"), '{"private":true}\n', { mode: 0o600 });
-  execFileSync(npm, ["install", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund", join(temp, filename)], {
+  execFileSync(npm, ["install", "--dry-run=false", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund", join(temp, filename)], {
     cwd: temp, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
   });
   const installed = join(temp, "node_modules", "@sars267", "pi-delegation-broker");

@@ -25,6 +25,10 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run release:check
+      - name: Verify local install during a publish dry run
+        env:
+          npm_config_dry_run: "true"
+        run: node scripts/check-installed-package.mjs
       - name: Offline Pi proxy and RPC integration
         env:
           # Short private mkdtemp paths keep Unix sockets portable on macOS.
