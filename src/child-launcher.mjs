@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { accessSync, constants, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { BEHAVIORAL_TOOLS } from "./capability-compiler.mjs";
 import { spawnChildRpc } from "./child-rpc.mjs";
 import { openPartialOutputJournal } from "./partial-output-journal.mjs";
 import { reviewSkills } from "./child-skills.mjs";
@@ -20,7 +21,6 @@ const DISPOSE_KILL_GRACE_MS = 2_000;
 const IMMEDIATE_COMPLETION_POLL_MS = 60;
 const IMMEDIATE_COMPLETION_MAX_POLLS = 100;
 const ACTIVE_RPCS = new Set();
-const BEHAVIORAL_TOOLS = ["broker_declare_action", "broker_checkpoint"];
 const EFFECT_TOOL = "propose_patch";
 const RECURSIVE_CHILD_TOOLS = ["broker_request_child", "broker_cancel_child"];
 
@@ -85,7 +85,7 @@ function buildChildArgs(config) {
   const args = [
     "--mode", "rpc",
     ...(config.offline ? ["--offline"] : []),
-    ...(config.isolatedDiscovery ? ["--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files"] : []),
+    ...(config.isolatedDiscovery ? ["--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-mcp"] : []),
     ...(config.scopedModel ? ["--models", config.scopedModel] : []),
     "--provider", config.provider,
     "--model", config.modelId,
@@ -295,7 +295,8 @@ class RpcChildSession {
       const status = event.result?.details?.brokerGuardTerminal?.status;
       if (typeof status === "string" && /^[a-z_]{1,64}$/.test(status)) this.#guardTerminal = status;
       const childReport = event.result?.details?.brokerChildReport;
-      if (isRecord(childReport) && ["progress", "ready", "blocked", "handback"].includes(childReport.state)) {
+      if (event.toolName === "broker_report" && event.isError !== true && event.result?.isError !== true
+        && isRecord(childReport) && ["progress", "ready", "blocked", "handback"].includes(childReport.state)) {
         this.#lastChildReport = Object.freeze({ ...childReport });
       }
     }
@@ -360,10 +361,13 @@ export async function spawnBrokeredChild({ spec, parentCwd, sessionsDir, childPi
   // that are about to be passed as --skill, or a mutated file would ride a reviewed path.
   const reviewedSkills = spec.skills ? reviewSkills(spec.skills) : undefined;
 
+  // Pi's default loadout omits grep, ls and find. Filtering it in session_start
+  // cannot activate them. Pin the same names the attested controller bound.
+  const pinnedTools = launchPolicy?.launcherAttestation ? launchPolicy.requiredActiveTools : undefined;
   const args = buildChildArgs({
     provider, modelId,
     thinkingLevel: spec.thinkingLevel ?? "off",
-    tools: spec.tools,
+    tools: pinnedTools ?? spec.tools,
     excludeTools: spec.excludeTools,
     sessionDir: sessionsDir,
     forkSessionFile,
@@ -444,7 +448,11 @@ export async function spawnBrokeredChild({ spec, parentCwd, sessionsDir, childPi
 
     const requiredTools = launchPolicy?.requiredActiveTools ?? [];
     const missing = requiredTools.filter((name) => !report.activeTools.includes(name));
-    if (missing.length > 0) throw new Error(`Required active tools missing: ${missing.join(", ")}. Active: ${report.activeTools.join(", ") || "none"}. Stderr: ${rpc.stderrTail() || "(empty)"}`);
+    if (missing.length > 0) throw new Error(`Required active tools missing: ${missing.join(", ")}`);
+
+    if (pinnedTools && report.activeTools.some((name) => !pinnedTools.includes(name))) {
+      throw new Error("Child exposes tools outside the bound controller loadout");
+    }
 
     const session = await RpcChildSession.start(rpc);
     return Object.freeze({

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { writeReport, readReport } from "../../src/report-store.mjs";
 import { writeJob } from "../../src/delegation-job-store.mjs";
@@ -104,7 +104,7 @@ assert.match(taskResult.content[0].text, /Admission pending/);
 assert.doesNotMatch(taskResult.content[0].text, /The child owns this deliverable/);
 
 // The child's tools and whether a cumulative cap exists must be visible at submission.
-assert.deepEqual(taskResult.details.childTools, ["read", "grep", "ls", "find", "test"]);
+assert.deepEqual(taskResult.details.childTools, ["read", "grep", "ls", "find"]);
 assert.ok(!taskResult.details.childTools.includes("bash"));
 assert.equal(taskResult.details.maxOutputTokens, null, "a parent without a declared cap must not create a hard cumulative stop");
 assert.match(taskResult.content[0].text, /no shell/);
@@ -175,6 +175,14 @@ assert.ok(!(await listTool.execute("private-list", {})).details.jobs.some(job =>
 const reportTime = Date.now();
 writeReport(join(agent, "delegation-broker/reports"), { taskId: "foreign-job", task: "PRIVATE_OTHER_SESSION", status: "failed", error: "private failure", startedAt: reportTime, completedAt: reportTime });
 assert.equal((await collectTool.execute("foreign-terminal", { taskId: "foreign-job" })).isError, true);
+const foreignJobPath = join(agent, "delegation-broker/jobs/foreign-job.json");
+const foreignReportPath = join(agent, "delegation-broker/reports/foreign-job.json");
+const foreignBefore = [foreignJobPath, foreignReportPath].map(path => readFileSync(path, "utf8"));
+const resumeDenied = await tools.get("delegate_resume").execute("foreign-resume", { id: "foreign-job", message: "Continue" }, new AbortController().signal, undefined, ctx);
+assert.equal(resumeDenied.isError, true);
+assert.match(resumeDenied.content[0].text, /owner session/);
+assert.deepEqual([foreignJobPath, foreignReportPath].map(path => readFileSync(path, "utf8")), foreignBefore,
+  "a registered resume call must validate ownership before changing either durable store");
 
 // A workflow node has no standalone job: its exact durable node result binds it to the owner.
 const ownWorkflow = durable.find(job => job.jobId === workflowId);

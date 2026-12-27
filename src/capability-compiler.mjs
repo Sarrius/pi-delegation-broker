@@ -36,12 +36,16 @@ const CAPABILITY_FIELDS = [
   "promptDigest", "behavioralEnforcement", "downgradePolicy",
 ];
 
-const OBSERVE_TOOLS = Object.freeze(["read", "grep", "ls", "find", "test"]);
+// Pi's read-only builtins. Test execution belongs to controller acceptance, not the child.
+const OBSERVE_TOOLS = Object.freeze(["read", "grep", "ls", "find"]);
 const OBSERVE_TOOL_SET = Object.freeze(new Set(OBSERVE_TOOLS));
+export const BEHAVIORAL_TOOLS = Object.freeze(["broker_declare_action", "broker_checkpoint", "broker_report"]);
 
 export function isImplicitlyDeclaredObserveTool(toolName, allowedTools) {
   const canonical = canonicalDeclaredToolName(toolName, allowedTools);
-  return typeof canonical === "string" && OBSERVE_TOOL_SET.has(canonical);
+  if (!OBSERVE_TOOL_SET.has(canonical)) return false;
+  if (allowedTools === undefined) return true;
+  return allowedTools instanceof Set ? allowedTools.has(canonical) : Array.isArray(allowedTools) && allowedTools.includes(canonical);
 }
 
 /**
@@ -70,9 +74,11 @@ function boundedStringArray(value, name, max = 20, maxLen = 500) {
   return Object.freeze([...value]);
 }
 
-function boundedToolArray(value) {
-  if (!Array.isArray(value) || value.length < 1 || value.length > 128) {
-    throw new Error("allowedTools must be an array of 1..128 tool names");
+function boundedToolArray(value, operationClass) {
+  // An explicit [] on an observe run grants no work tools, never Pi's defaults.
+  const min = operationClass === "observe" ? 0 : 1;
+  if (!Array.isArray(value) || value.length < min || value.length > 128) {
+    throw new Error(`allowedTools must be an array of ${min}..128 tool names`);
   }
   for (const tool of value) {
     if (typeof tool !== "string" || !TOOL_NAME.test(tool)) throw new Error(`allowedTools entry is not a bounded tool name: ${tool}`);
@@ -97,7 +103,7 @@ export function createEffectiveChildCapability(input) {
     operationClass: OPERATION_CLASSES.has(input.operationClass) ? input.operationClass : (() => { throw new Error("operationClass must be observe, propose_patch, apply, or external_write"); })(),
     admissionClass: ADMISSION_CLASSES.has(input.admissionClass) ? input.admissionClass : (() => { throw new Error("admissionClass must be control, verify, or work"); })(),
     doneWhen: boundedStringArray(input.doneWhen, "doneWhen"),
-    allowedTools: boundedToolArray(input.allowedTools),
+    allowedTools: boundedToolArray(input.allowedTools, input.operationClass),
     profileSupports: boundedStringArray(input.profileSupports, "profileSupports", 64, 64),
     budget: validateBudget(input.budget),
     latencyBudgetMs: Number.isSafeInteger(input.latencyBudgetMs) && input.latencyBudgetMs > 0 ? input.latencyBudgetMs : (() => { throw new Error("latencyBudgetMs must be a positive safe integer"); })(),
@@ -181,17 +187,19 @@ export function compileEffectiveChildCapability(cap) {
     "## Brokered child capability",
     `operation_class: ${cap.operationClass}`,
     `admission_class: ${cap.admissionClass}`,
-    `allowed_tools: ${cap.allowedTools.join(", ")}`,
+    `allowed_tools: ${cap.allowedTools.join(", ") || "none"}`,
     ...(cap.delegation ? [`delegation: read_only_canary depth=${cap.delegation.depth}/${cap.delegation.maxDepth} children=${cap.delegation.maxChildren}`] : []),
-    "Invoke tools by the names above, never the mcp_pi_ prefix.",
-    "Invoke read-only observe tools directly; the broker declares and authorizes those read-only actions automatically.",
+    "Use only the tools actually listed in this request, by their exact names, never the mcp_pi_ prefix.",
+    ...(cap.allowedTools.some(name => OBSERVE_TOOL_SET.has(name)) ? [
+      "Invoke read-only observe tools directly; the broker declares and authorizes those read-only actions automatically.",
+    ] : []),
     "Use broker_report to report structured status: state='progress' (milestone summary), state='ready' (final summary), state='blocked' (one concrete question when an ambiguity blocks you; stops this turn and releases the lease until resumed), or state='handback' (one-sentence reason when the request exceeds your scope or capability).",
     ...(effectTools.length > 0 ? [
       `effect_tools_requiring_explicit_declaration: ${effectTools.join(", ")}`,
       "Call broker_declare_action immediately before every effect-capable tool, with that exact tool name and exact arguments.",
       "After calling it, wait for that declaration to succeed; only then invoke the declared effect tool in the next step, never in the same response.",
     ] : [
-      "No effect-capable tools are allowed. Do not call broker_declare_action; invoke observe tools directly.",
+      "No effect-capable tools are allowed. Do not call broker_declare_action.",
     ]),
     `done_when:`,
     ...cap.doneWhen.map((c) => `  - ${c}`),

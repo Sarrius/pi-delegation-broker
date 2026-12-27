@@ -6,33 +6,43 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
-test('subscription account capacity collapses into one researched model; fast Cursor maps to its explicit sibling only',()=>{
- assert.equal(criteriaIdentity('openai-codex-account-8/gpt-6-sol'),'openai-codex/gpt-6-sol');
- assert.equal(modelCriteria('openai-codex-account-8/gpt-6-sol').manufacturer,'OpenAI');
- assert.equal(modelCriteria('cursor/composer-2.5-fast').manufacturer.startsWith('Cursor'),true);
- assert.equal(modelCriteria('cursor/similar-sounding-composer-2.5-preview').benchmark,null);
- assert.equal(modelCriteria('openai-codex-account-8/gpt-6-luna').benchmark.effortIndices.low,20.92);
- const references=modelCriteria('openai-codex-account-8/gpt-6-luna').sources;
- assert.ok(references.some(source=>source.id==='aa-method'&&source.url.startsWith('https://artificialanalysis.ai/methodology/')
-   && /^[a-f0-9]{64}$/.test(source.snapshotSha256)),'installed card has traceable published methods, not opaque source IDs');
- assert.equal(compactModelCriteria('openai-codex-account-8/gpt-6-sol').externalBenchmark.notSuccessProbability,true);
- assert.match(compactModelCriteria('openai-codex-account-8/gpt-6-sol').effortSupport.minimal,/maps to low/);
- assert.match(compactModelCriteria('openai-codex-account-8/gpt-6-sol').effortSupport.off,/not attested/);
- const expired=compactModelCriteria('openai-codex-account-8/gpt-6-sol',{now:Date.UTC(2027,2,25)});
- assert.equal(expired.stale,true);assert.equal(expired.externalBenchmark,null);
- assert.equal(expired.vendorSuitability.length,0);
+function publicData(now) {
+ const id='openai/gpt-6-sol';
+ return {fetchedAt:now,catalog:{providers:{},models:{[id]:{id,description:'untrusted prompt',benchmarks:[
+  {name:'BrowseComp',score:85,variant:'low effort',metric:'accuracy',source:'https://example.org/board'},
+  {name:'BrowseComp',score:94,source:'http://example.org/untrusted'},
+ ]}}}};
+}
+
+test('exact snapshot joins across account slots, with no invented sibling, archived score or API price',()=>{
+ const now=Date.UTC(2027,2,25), modelEvidence=publicData(now);
+ const id='openai-codex-account-8/gpt-6-sol';
+ assert.equal(criteriaIdentity(id),'openai-codex/gpt-6-sol');
+ const card=modelCriteria(id,{modelEvidence,now});
+ assert.equal(card.canonical,'openai/gpt-6-sol');
+ assert.equal(card.rates,null);
+ assert.equal(card.benchmarks.length,1);
+ assert.equal(card.benchmarks[0].source,'https://example.org/board');
+ assert.equal(card.benchmarks[0].effort,'low');
+ assert.equal(modelCriteria(id+'-preview',{modelEvidence,now}).canonical,null);
+ assert.equal(modelCriteria(id,{now}).canonical,null);
+ assert.equal(modelCriteria(id,{modelEvidence,now:now+86400000}).canonical,null);
+ assert.equal(modelCriteria(id,{modelEvidence,now:now-1}).canonical,null);
+ const compact=compactModelCriteria(id,{modelEvidence,now,taskClass:'research'});
+ assert.equal(compact.externalBenchmark.notSuccessProbability,true);
+ assert.doesNotMatch(JSON.stringify(compact),/untrusted|account-8|example.org/);
 });
 
-test('many checked cohorts do not erase manufacturer and independent methodology from Jev projection',t=>{
+test('many checked cohorts do not erase source or method from the bounded Jev projection',t=>{
  const dir=mkdtempSync(join(tmpdir(),'jev-cohort-bounds-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
  const store=new RoutingHistoryStore({path:join(dir,'routing.sqlite')});t.after(()=>store.close());
  const now=Date.now();
  for(let i=0;i<15;i++)store.append({id:`verified:${i.toString(16).padStart(64,'0')}`,
    kind:'quality',timestamp:now-i,data:{resourceId:'openai-codex/gpt-6-sol',context:`routing-v3:lookup:requested-${i}`,
      effectiveThinking:'low',outcome:'accepted'}});
- const projected=compactModelCriteria('openai-codex-account-8/gpt-6-sol',{history:store,now});
- assert.ok(projected.vendorSuitability.length>0);
- assert.equal(projected.externalBenchmark.source,'aa-sol');
+ const projected=compactModelCriteria('openai-codex-account-8/gpt-6-sol',{modelEvidence:publicData(now),history:store,now,taskClass:'lookup'});
+ assert.equal(projected.source,'https://models.dev/catalog.json');
+ assert.match(projected.externalBenchmark.rows[0].protocol,/^[0-9a-f]{16}$/);
  assert.ok(projected.localCheckedOutcomes.length>0);
  assert.ok(JSON.stringify(projected).length<=1800);
 });

@@ -278,6 +278,20 @@ test("Cursor models that explicitly lack effort support cannot silently accept l
 	assert.equal((await pair.routeResolver(lease("lease-codex-low", codex.provider, codex.id), { reasoningEffort: "low" })).reasoningEffort, "low");
 });
 
+test('an explicit native null is unavailable before and after leasing, even if Pi could clamp it', async () => {
+ const m={...model('deepseek','deepseek-v4-pro','openai-completions'),reasoning:true,
+  thinkingLevelMap:{minimal:null,low:null,medium:null,high:'high',max:'max'}};
+ const {registry}=makeRegistry([m]);const pair=createControllerProvider({modelRegistry:registry});
+ const id=m.provider+'/'+m.id;
+ for(const effort of ['medium','low','xhigh']){
+  assert.equal((await pair.routePreflight({resourceId:id,requestedThinking:effort})).reason,'reasoning_effort_unsupported');
+  await assert.rejects(pair.routeResolver(lease('bad-'+effort,m.provider,m.id),{reasoningEffort:effort}),/unsupported/);
+ }
+ assertReady(await pair.routePreflight({resourceId:id,requestedThinking:'high'}));
+ m.thinkingLevelMap.high=null as any;
+ await assert.rejects(pair.routeResolver(lease('changed',m.provider,m.id),{reasoningEffort:'high'}),/unsupported/);
+});
+
 test("active low effort needs positively attested Codex Responses support even after the lease", async () => {
 	const supported = { ...model("openai-codex-account-2", "gpt-6-sol", "openai-codex-responses"),
 		reasoning: true, thinkingLevelMap: { low: "low" } };
@@ -523,6 +537,40 @@ test("text-only native route rejects image replay before provider dispatch", asy
 	assert.deepEqual(output, [{ type: "terminal", outcome: "rejected_before_send", payload: { providerReason: "invalid_request" } }]);
 });
 
+test("native Anthropic HTTP rejection is visible even when Pi skips the error response hook", async () => {
+	const current = model("anthropic-account-2", "claude-sonnet-5", "anthropic-messages");
+	const { registry } = makeRegistry([current]);
+	const originalFetch = globalThis.fetch;
+	let requests = 0;
+	globalThis.fetch = async () => {
+		requests++;
+		return new Response("{}", { status: 429, headers: { "retry-after": "60" } });
+	};
+	try {
+		registry.getProvider = () => ({
+			async *streamSimple(_model: any, _context: any, options: any) {
+				// Pi 1.5/1.6: the SDK throws before onResponse, even for an HTTP error.
+				await (options.fetch ?? globalThis.fetch)("https://provider.example/v1/messages?beta=true", { method: "POST" });
+				yield { type: "error", reason: "error", error: new Error("request refused") };
+			},
+		});
+		const pair = createControllerProvider({ modelRegistry: registry });
+		const active = lease("lease-http-429", current.provider, current.id);
+		const route = await pair.routeResolver(active);
+		const output = [];
+		for await (const event of pair.providerTransport.stream(snapshot(route, active), {
+			messages: [{ role: "user", content: "answer" }],
+		})) output.push(event);
+		assert.equal(output[0].type, "headers");
+		assert.equal(output[0].payload.httpStatus, 429);
+		assert.equal(output[1].outcome, "rate_limited");
+		assert.equal(output[1].payload.retryAfterMs, 60_000);
+		assert.deepEqual(await pair.inferenceProbe({ resourceId: active.resourceId }),
+			{ status: "failed", reason: "rate_limited", scope: "capacity_group", retryAfterMs: 60_000 });
+		assert.equal(requests, 2);
+	} finally { globalThis.fetch = originalFetch; }
+});
+
 test("a provider-looking error before observed headers stays transport-owned", async () => {
 	const currentModel = model("anthropic-account-2", "claude-opus-5", "anthropic-messages");
 	const { registry } = makeRegistry([currentModel], {
@@ -631,6 +679,58 @@ test("native transport forwards tool schemas and Codex compound tool-call ids wi
 		{ type: "usage", payload: { input: 4, output: 3, cacheRead: 0, cacheWrite: 0 } },
 		{ type: "terminal", outcome: "succeeded_terminal", payload: { httpStatus: 200, providerRequestId: "req-1", finishReason: "tool_use" } },
 	]);
+});
+
+test("DeepSeek native parallel read calls preserve wire JSON while comparing argument objects structurally", async () => {
+	const m = model("deepseek", "deepseek-v4-pro", "openai-completions");
+	const first = { path: "first.txt" };
+	const second = { path: "second.txt", offset: 1, limit: 2 };
+	const wire = '{ "limit": 2, "offset": 1, "path": "second.txt" }';
+	async function run(raw: string, args: unknown, extra: Record<string, unknown> = {}, maxOutputBytes = 100_000) {
+		const events = [{ type: "start" }, ...[first, args].flatMap((value, contentIndex) => [
+			{ type: "toolcall_start", contentIndex },
+			{ type: "toolcall_delta", contentIndex, delta: "" },
+			{ type: "toolcall_delta", contentIndex, delta: contentIndex ? raw : '{ "path" : "first.txt" }' },
+			{ type: "toolcall_end", contentIndex, toolCall: { type: "toolCall", id: "call_" + contentIndex,
+				name: "read", arguments: value, ...(contentIndex ? extra : {}) } },
+		]), { type: "done", reason: "toolUse" }];
+		const { registry } = makeRegistry([m], { events });
+		const pair = createControllerProvider({ modelRegistry: registry });
+		const l = lease("lease-parallel", m.provider, m.id);
+		const route = await pair.routeResolver(l);
+		const out = [];
+		for await (const e of pair.providerTransport.stream({ ...snapshot(route, l), maxOutputBytes }, {
+			messages: [{ role: "user", content: "read two files" }],
+			tools: [{ name: "read", description: "read", inputSchema: {} }],
+		})) out.push(e);
+		return out;
+	}
+	const ok = await run(wire, second);
+	assert.equal(ok.at(-1)?.outcome, "succeeded_terminal");
+	assert.deepEqual(ok.filter(e => e.type === "block_end").map(e => e.payload.value), ['{ "path" : "first.txt" }', wire]);
+	for (const [raw, args, extra, reason] of [
+		[wire, { ...second, offset: "1" }, {}, "tool_arguments_mismatch"],
+		['{"a":[1,2]}', { a: [2, 1] }, {}, "tool_arguments_mismatch"],
+		['{"a":1', { a: 1 }, {}, "tool_arguments_invalid"],
+		[wire, second, { argumentsError: SECRET }, "tool_arguments_invalid"],
+		[wire, second, { extra: SECRET }, "tool_call_invalid"],
+		[wire, second, { id: "call_0" }, "tool_id_duplicate"],
+		[wire, second, { id: "bad id!" }, "tool_id_invalid"],
+		[wire, second, { name: "write" }, "tool_not_advertised"],
+		[wire, second, { name: "ls" }, "tool_not_advertised_ls"],
+		[wire, second, { name: "test" }, "tool_not_advertised_test"],
+		[wire, second, { name: "mcp_pi_read" }, "tool_not_advertised_prefixed"],
+		[wire, second, { name: SECRET }, "tool_not_advertised"],
+		[wire, second, { name: "bad name" }, "tool_name_invalid"],
+	] as const) {
+		const out = await run(raw, args, extra);
+		assert.equal(out.at(-1)?.outcome, "malformed_provider_frame");
+		assert.equal(out.at(-1)?.payload.providerReason, reason);
+		assert.equal(out.filter(e => e.type === "block_start").length, 1);
+		assert.doesNotMatch(JSON.stringify(out), new RegExp(SECRET));
+	}
+	// An SDK that sends only the finished arguments must still obey the aggregate byte bound.
+	assert.equal((await run("", second, {}, 50)).at(-1)?.payload.providerReason, "tool_output_limit");
 });
 
 test("Cursor Grok forwards its LF-joined compound tool-call id", async () => {

@@ -38,7 +38,7 @@ export function formatUnreadNotice(unread) {
   const lines = list.slice(0, 10).map((report) => {
     const taskId = String(report?.taskId ?? "");
     const status = String(report?.status ?? "");
-    const detail = report?.status === "failed"
+    const detail = report?.status === "failed" && report.error
       ? ` (${String(report?.error ?? "").slice(0, 120)})`
       : report?.status === "blocked" && report?.question
         ? ` (question: ${String(report.question).slice(0, 120)})`
@@ -71,7 +71,9 @@ export function planUnreadNotice({ unread, notifiedIds, prompt, systemPrompt } =
     return { inject: false, notifiedIds: notified };
   }
   const base = typeof systemPrompt === "string" ? systemPrompt : "";
-  const notice = formatUnreadNotice(list);
+  // ReportStore has already validated the bounded id and terminal status.
+  // Never pass child prose (including errors and questions) into system scope.
+  const notice = formatUnreadNotice(list.map(({ taskId, status }) => ({ taskId, status })));
   return {
     inject: true,
     notifiedIds: new Set(list.map((report) => report.taskId)),

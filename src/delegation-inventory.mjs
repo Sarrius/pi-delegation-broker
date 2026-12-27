@@ -18,6 +18,9 @@ export function delegationInventory({registry, inventory=[], currency={}, pools=
     const poolFact=resource.pool ? pools[resource.pool] : undefined;
     let state='unknown'; const reasons=[...policy.reasons];
     if (!enabled) {state='stopped'; reasons.push('broker_stopped');}
+    else if (preferences?.allowedProviders && !preferences.allowedProviders.includes(model.provider)) {
+      state='excluded'; reasons.push('provider_not_allowed');
+    }
     else if (!policy.eligible || tier==='apex') {state='excluded'; if(tier==='apex') reasons.push('requires_explicit_controller_admission');}
     else if (resource.pool && poolBlocksWork(poolFact,now)) {state='excluded';reasons.push('pool_near_exhausted');}
     else if (health?.retiring || (health?.state && !['healthy','unknown'].includes(health.state))) state='unavailable';
@@ -41,6 +44,7 @@ export function delegationInventory({registry, inventory=[], currency={}, pools=
       if (state === 'probe_eligible') reasons.push('recovery_probe_required');
     }
     return {resourceId:id,provider:model.provider,modelId:model.modelId,tier,state,reasons,
+      supportedEfforts:resource.catalog?.efforts?.supported??[],
       capabilities:registry.profiles?.[resource.profile]?.supports??[],enforcement:health?.enforcement??null,
       confidence:health?.confidence??'unknown',capacityGroup:health?.capacityGroup??null,
       freeChildSlots:health ? Math.max(0,health.maxConcurrent-(health.controlReserve??1)-(health.verifyReserve??0)-health.activeLeases) : null,

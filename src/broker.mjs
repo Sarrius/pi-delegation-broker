@@ -105,8 +105,10 @@ export class SqliteLeaseBroker {
   #resourceRanker;
   #reconcileRegistryOnStart;
   #preserveUnlistedResources;
+  #transactionClock;
 
   constructor({
+    transactionClock,
     path, registry, maxPendingTasks = 1_000, agingStepMs = 30_000,
     behavioralEnforcement = "unavailable", verificationReceiptVerifier, resourceRanker,
     reconcileRegistryOnStart = false, preserveUnlistedResources = false,
@@ -126,6 +128,8 @@ export class SqliteLeaseBroker {
       throw new Error("resourceRanker must be a controller-owned function");
     }
     if (typeof reconcileRegistryOnStart !== "boolean") throw new Error("reconcileRegistryOnStart must be boolean");
+    if (transactionClock !== undefined && typeof transactionClock !== "function") throw new Error("invalid broker clock");
+    this.#transactionClock = transactionClock;
     this.#maxPendingTasks = maxPendingTasks;
     this.#agingStepMs = agingStepMs;
     this.#behavioralEnforcement = behavioralEnforcement;
@@ -153,7 +157,7 @@ export class SqliteLeaseBroker {
   close() { this.#db.close(); }
 
   reserve(contract, now) {
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       this.#expire(now);
       return this.#reserveCore(contract, now);
     });
@@ -165,7 +169,7 @@ export class SqliteLeaseBroker {
    * processes or model context.
    */
   submit(contract, now) {
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       this.#expire(now);
       const reservation = this.#reserveCore(contract, now);
       if (reservation.status !== "denied_capacity") return reservation;
@@ -220,7 +224,7 @@ export class SqliteLeaseBroker {
   /** Atomically retry eligible queued contracts with class preference plus bounded aging. */
   dispatchPending(now, limit = 100) {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1_000) throw new Error("dispatch limit must be between 1 and 1000");
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       this.#expire(now);
       // Orphaned claimed tasks escalate too: a claimed task whose lease row is gone belongs to
       // a child that has definitively exited (release deletes the row on any exit, success or
@@ -298,8 +302,8 @@ export class SqliteLeaseBroker {
 
   /** Owner action can provide a new deterministic wake-up time after repair. */
   reschedulePending(taskId, recoveryOwner, eligibleAt, now) {
-    if (!Number.isSafeInteger(eligibleAt) || eligibleAt <= now) return { status: "denied_policy" };
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
+      if (!Number.isSafeInteger(eligibleAt) || eligibleAt <= now) return { status: "denied_policy" };
       const update = this.#db.prepare(`
         UPDATE pending_tasks SET state = 'waiting', eligible_at = ?, updated_at = ?
         WHERE task_id = ? AND recovery_owner = ? AND state IN ('waiting', 'escalated') AND deadline_at > ?
@@ -312,7 +316,7 @@ export class SqliteLeaseBroker {
 
   finishPending(taskId, state, now) {
     if (!PENDING_STATES.has(state) || (state !== "completed" && state !== "failed")) return { status: "denied_policy" };
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       const pending = this.#db.prepare("SELECT lease_id FROM pending_tasks WHERE task_id = ? AND state IN ('waiting', 'ready', 'escalated')").get(taskId);
       if (!pending) return { status: "denied_policy" };
       if (pending.lease_id && this.#db.prepare("SELECT 1 FROM leases WHERE lease_id = ?").get(pending.lease_id)) {
@@ -329,7 +333,7 @@ export class SqliteLeaseBroker {
   }
 
   trackLeasedTask(contract, leaseId, fencingToken, now) {
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       this.#expire(now);
       const lease = this.#db.prepare("SELECT * FROM leases WHERE lease_id = ? AND fencing_token = ? AND expires_at > ?").get(leaseId, fencingToken, now);
       // A bare denial is undiagnosable in production: the caller cannot tell an expired lease
@@ -354,11 +358,16 @@ export class SqliteLeaseBroker {
       // silently rebound to a different lease, which would let one route overwrite another's
       // pending verification.
       const existing = this.#db.prepare("SELECT state FROM pending_tasks WHERE task_id = ?").get(contract.taskId);
-      if (existing?.state !== "waiting") return { status: "denied_policy", reason: existing ? `task_state_${existing.state}` : "task_missing" };
+      // A fresh, explicitly leased runner attempt may continue a retired no-result attempt.
+      // This is not queue redispatch and must never reopen verifier-rejected/completed work.
+      const terminal = existing?.state === 'failed' ? this.#db.prepare(`SELECT payload FROM events
+        WHERE type = 'TaskTerminal' AND json_extract(payload, '$.taskId') = ? ORDER BY sequence DESC LIMIT 1`).get(contract.taskId) : undefined;
+      const retired = terminal && JSON.parse(terminal.payload).source === 'controller_closed_without_result';
+      if (existing?.state !== "waiting" && !retired) return { status: "denied_policy", reason: existing ? `task_state_${existing.state}` : "task_missing" };
       const rebound = this.#db.prepare(`
         UPDATE pending_tasks SET state = 'claimed', lease_id = ?, updated_at = ?, eligible_at = NULL
-        WHERE task_id = ? AND state = 'waiting'
-      `).run(leaseId, now, contract.taskId);
+        WHERE task_id = ? AND state = ?
+      `).run(leaseId, now, contract.taskId, existing.state);
       if (rebound.changes !== 1) return { status: "denied_policy", reason: "task_rebind_failed" };
       this.#record(now, "TaskTracked", { taskId: contract.taskId, leaseId, rebound: true });
       return { status: "tracked" };
@@ -366,7 +375,7 @@ export class SqliteLeaseBroker {
   }
 
   claimReadyTask(taskId, leaseId, contract, now) {
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       this.#expire(now);
       const pending = this.#db.prepare(`
         SELECT p.contract, l.*
@@ -385,23 +394,32 @@ export class SqliteLeaseBroker {
     });
   }
 
-  abandonClaimedTask(taskId, leaseId, fencingToken, now) {
-    return this.#transaction(() => {
+  abandonClaimedTask(taskId, leaseId, fencingToken, now, retire = false) {
+    if (typeof retire !== 'boolean') return { status: 'denied_policy' };
+    return this.#at(now, (now) => {
       const pending = this.#db.prepare("SELECT deadline_at, recovery_owner FROM pending_tasks WHERE task_id = ? AND lease_id = ? AND state = 'claimed'")
         .get(taskId, leaseId);
-      if (!pending) return { status: "denied_policy" };
-      const lease = this.#db.prepare("SELECT * FROM leases WHERE lease_id = ? AND fencing_token = ?").get(leaseId, fencingToken);
+      if (!pending) {
+        const prior = retire && this.#db.prepare(`SELECT 1 FROM events WHERE type = 'TaskTerminal'
+          AND json_extract(payload, '$.source') = 'controller_closed_without_result'
+          AND json_extract(payload, '$.taskId') = ? AND json_extract(payload, '$.leaseId') = ?
+          AND json_extract(payload, '$.fencingToken') = ? LIMIT 1`).get(taskId, leaseId, fencingToken);
+        return { status: prior ? 'failed' : 'denied_policy' };
+      }
+      const lease = this.#db.prepare("SELECT * FROM leases WHERE lease_id = ?").get(leaseId);
+      if (lease && lease.fencing_token !== fencingToken) return { status: 'denied_policy' };
       if (lease) {
         this.#db.prepare("DELETE FROM leases WHERE lease_id = ?").run(leaseId);
         this.#afterLeaseRemoved(lease, now);
       }
-      const state = pending.deadline_at > now ? "waiting" : "escalated";
+      const state = retire ? 'failed' : pending.deadline_at > now ? "waiting" : "escalated";
       this.#db.prepare("UPDATE pending_tasks SET state = ?, eligible_at = ?, updated_at = ?, lease_id = NULL WHERE task_id = ? AND state = 'claimed'")
         .run(state, state === "waiting" ? now : null, now, taskId);
-      this.#record(now, state === "waiting" ? "TaskRequeued" : "TaskEscalated", {
+      this.#record(now, retire ? 'TaskTerminal' : state === "waiting" ? "TaskRequeued" : "TaskEscalated", {
         taskId,
+        ...(retire ? { status: 'failed', source: 'controller_closed_without_result', leaseId, fencingToken } : {}),
         recoveryOwner: pending.recovery_owner,
-        reason: "claimed_child_not_handed",
+        reason: retire ? 'handed_child_closed_without_result' : "claimed_child_not_handed",
       });
       return { status: state };
     });
@@ -413,7 +431,7 @@ export class SqliteLeaseBroker {
    * receipt, or escalates at its already registered reconciliation deadline.
    */
   releaseClaimedTaskForVerification(taskId, leaseId, fencingToken, now) {
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       const pending = this.#db.prepare("SELECT state FROM pending_tasks WHERE task_id = ? AND lease_id = ? AND state IN ('claimed', 'awaiting_result')")
         .get(taskId, leaseId);
       if (!pending) return { status: "denied_policy" };
@@ -450,7 +468,7 @@ export class SqliteLeaseBroker {
       receiptVerified = this.#verificationReceiptVerifier(verdict, Object.freeze({ taskId, leaseId, fencingToken })) === true;
     } catch { /* fail closed */ }
     if (!receiptVerified) return { status: "denied_verification", reason: "receipt_not_authenticated" };
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       const pending = this.#db.prepare("SELECT 1 FROM pending_tasks WHERE task_id = ? AND lease_id = ? AND state = 'awaiting_result'")
         .get(taskId, leaseId);
       if (!pending) return { status: "denied_policy" };
@@ -482,7 +500,7 @@ export class SqliteLeaseBroker {
   }
 
   queueWaitMetrics(now) {
-    this.#assertNondecreasingTime(now);
+    now = this.#currentTime(now);
     if (!Number.isSafeInteger(now) || now < 0) throw new Error("queue wait metrics require a non-negative safe-integer time");
     const rows = this.#db.prepare(`
       SELECT admission_class, created_at FROM pending_tasks
@@ -520,7 +538,7 @@ export class SqliteLeaseBroker {
   }
 
   heartbeat(leaseId, fencingToken, now, ttlMs = 30_000) {
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       const expiresAt = now + ttlMs;
       const update = this.#db.prepare("UPDATE leases SET expires_at = ? WHERE lease_id = ? AND fencing_token = ? AND expires_at > ?")
         .run(expiresAt, leaseId, fencingToken, now);
@@ -541,7 +559,7 @@ export class SqliteLeaseBroker {
    * included in audit events and is invalidated by lease release/expiry.
    */
   issueLeaseCapability(leaseId, fencingToken, now) {
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       const lease = this.#db.prepare("SELECT * FROM leases WHERE lease_id = ? AND fencing_token = ? AND expires_at > ?")
         .get(leaseId, fencingToken, now);
       if (!lease) return { status: "denied_lease" };
@@ -563,7 +581,7 @@ export class SqliteLeaseBroker {
    * but cannot nominate, replace, or broaden it.
    */
   bindEffectiveChildCapability(leaseId, fencingToken, capability, now) {
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       const lease = this.#db.prepare("SELECT * FROM leases WHERE lease_id = ? AND fencing_token = ? AND expires_at > ?")
         .get(leaseId, fencingToken, now);
       if (!lease) return { status: "denied_lease" };
@@ -599,7 +617,7 @@ export class SqliteLeaseBroker {
 
   /** Return the exact capability previously bound by the controller for an active lease. */
   effectiveChildCapabilityForLease(leaseId, fencingToken, now) {
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       const row = this.#db.prepare(`
         SELECT c.capability
         FROM effective_child_capabilities c JOIN leases l ON l.lease_id = c.lease_id
@@ -622,7 +640,7 @@ export class SqliteLeaseBroker {
    * expiry check below without hashing its moving timestamp into the observation.
    */
   behavioralStateDigestForLease(leaseId, fencingToken, now) {
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       const row = this.#db.prepare(`
         SELECT l.lease_id, l.fencing_token, l.task_id, l.resource_id,
                r.state AS resource_state, r.cooldown_until AS resource_cooldown_until,
@@ -642,7 +660,7 @@ export class SqliteLeaseBroker {
 
   /** Validate a child-scoped IPC capability without exposing controller authority. */
   leaseForCapability(capability, now) {
-    this.#assertNondecreasingTime(now);
+    now = this.#currentTime(now);
     if (typeof capability !== "string" || !capability) return { status: "denied_capability" };
     const row = this.#db.prepare(`
       SELECT l.*
@@ -664,8 +682,7 @@ export class SqliteLeaseBroker {
    * exact provider token usage does not exist at the controller before a send.
    */
   reserveProviderInput(leaseId, fencingToken, inputUpperBound, now) {
-    return this.#transaction(() => {
-      this.#assertNondecreasingTime(now);
+    return this.#at(now, (now) => {
       const lease = this.#db.prepare("SELECT * FROM leases WHERE lease_id = ? AND fencing_token = ? AND expires_at > ?")
         .get(leaseId, fencingToken, now);
       if (!lease) return { status: "denied_lease" };
@@ -700,8 +717,7 @@ export class SqliteLeaseBroker {
    * remains supported for older callers that intentionally already accounted the input.
    */
   recordProviderUsage(leaseId, fencingToken, usage, now, { inputReserved = false, reservedInputUpperBound } = {}) {
-    return this.#transaction(() => {
-      this.#assertNondecreasingTime(now);
+    return this.#at(now, (now) => {
       const lease = this.#db.prepare("SELECT * FROM leases WHERE lease_id = ? AND fencing_token = ? AND expires_at > ?")
         .get(leaseId, fencingToken, now);
       if (!lease) return { status: "denied_lease" };
@@ -753,7 +769,7 @@ export class SqliteLeaseBroker {
 
   /** Record already-classified provider telemetry without retaining raw child input. */
   recordProviderEvent(leaseId, fencingToken, inputDigest, event, now) {
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       const lease = this.#db.prepare("SELECT * FROM leases WHERE lease_id = ? AND fencing_token = ? AND expires_at > ?")
         .get(leaseId, fencingToken, now);
       if (!lease) return { status: "denied_lease" };
@@ -764,7 +780,7 @@ export class SqliteLeaseBroker {
 
   /** Record a controller-observed behavioral gate fact without provider-health semantics. */
   recordBehavioralEvent(leaseId, fencingToken, event, now) {
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       const lease = this.#db.prepare("SELECT * FROM leases WHERE lease_id = ? AND fencing_token = ? AND expires_at > ?")
         .get(leaseId, fencingToken, now);
       if (!lease) return { status: "denied_lease" };
@@ -774,7 +790,7 @@ export class SqliteLeaseBroker {
   }
 
   release(leaseId, fencingToken, reason, now) {
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       const lease = this.#db.prepare("SELECT * FROM leases WHERE lease_id = ? AND fencing_token = ?").get(leaseId, fencingToken);
       if (!lease) return { status: "denied_lease" };
       this.#db.prepare("DELETE FROM leases WHERE lease_id = ?").run(leaseId);
@@ -789,7 +805,7 @@ export class SqliteLeaseBroker {
   }
 
   expire(now) {
-    return this.#transaction(() => this.#expire(now));
+    return this.#at(now, (now) => this.#expire(now));
   }
 
   markRateLimited(resourceId, retryAfterMs, now) {
@@ -799,7 +815,7 @@ export class SqliteLeaseBroker {
       const receipt = this.markUnknown(resourceId, now, "model_quota", "resource", retryAfterMs, "dispatch");
       return { ...receipt, status: "cooling_down", until: receipt.retryAt };
     }
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       const resource = this.#db.prepare(`
         SELECT r.capacity_group, g.default_cooldown_ms, g.cooldown_until
         FROM resources r JOIN capacity_groups g ON g.id = r.capacity_group
@@ -858,8 +874,7 @@ export class SqliteLeaseBroker {
   markUnknown(resourceId, now, reason = "unknown", scope = "resource", retryAfterMs, evidence = "catalog") {
     if (scope !== "resource" && scope !== "capacity_group") throw new Error("markUnknown scope must be resource or capacity_group");
     if (evidence !== "catalog" && evidence !== "dispatch") throw new Error("markUnknown evidence must be catalog or dispatch");
-    return this.#transaction(() => {
-      this.#assertNondecreasingTime(now);
+    return this.#at(now, (now) => {
       const resource = this.#db.prepare(`
         SELECT r.capacity_group, r.state, r.cooldown_until, g.probe_interval_ms
         FROM resources r JOIN capacity_groups g ON g.id = r.capacity_group
@@ -914,8 +929,7 @@ export class SqliteLeaseBroker {
    */
   markAvailabilityObserved(resourceId, now, scope = "capacity_group") {
     if (scope !== "resource" && scope !== "capacity_group") throw new Error("markAvailabilityObserved scope must be resource or capacity_group");
-    return this.#transaction(() => {
-      this.#assertNondecreasingTime(now);
+    return this.#at(now, (now) => {
       const resource = this.#db.prepare("SELECT capacity_group FROM resources WHERE id = ?").get(resourceId);
       if (!resource) throw new Error(`Unknown resource ${resourceId}`);
       // A route condemned while dispatching real inference is deliberately left alone: listing the
@@ -936,7 +950,7 @@ export class SqliteLeaseBroker {
   }
 
   markProviderSucceeded(leaseId, fencingToken, now) {
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       const lease = this.#db.prepare("SELECT * FROM leases WHERE lease_id = ? AND fencing_token = ? AND expires_at > ?")
         .get(leaseId, fencingToken, now);
       if (!lease) return { status: "denied_lease" };
@@ -958,7 +972,7 @@ export class SqliteLeaseBroker {
 
   /** Explicit controller repair override; ordinary provider success uses markProviderSucceeded. */
   markHealthy(resourceId, now) {
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       const resource = this.#db.prepare("SELECT capacity_group FROM resources WHERE id = ?").get(resourceId);
       if (!resource) throw new Error(`Unknown resource ${resourceId}`);
       this.#db.prepare("UPDATE resources SET state = 'healthy', cooldown_until = 0, unhealthy_evidence = NULL WHERE id = ?").run(resourceId);
@@ -972,7 +986,7 @@ export class SqliteLeaseBroker {
   }
 
   authorizeEffect(intent, now) {
-    this.#assertNondecreasingTime(now);
+    now = this.#currentTime(now);
     const lease = this.#db.prepare("SELECT * FROM leases WHERE lease_id = ?").get(intent.leaseId);
     if (!lease || lease.fencing_token !== intent.fencingToken || lease.expires_at <= now || lease.task_id !== intent.taskId) {
       return { status: "denied_lease" };
@@ -988,7 +1002,7 @@ export class SqliteLeaseBroker {
 
   /** Durable idempotency ledger boundary; it does not perform an external effect. */
   recordEffect(intent, now) {
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       const authorization = this.authorizeEffect(intent, now);
       if (authorization.status !== "authorized") return authorization;
       const existing = this.#db.prepare("SELECT receipt FROM effect_receipts WHERE idempotency_key = ?").get(intent.idempotencyKey);
@@ -1280,9 +1294,8 @@ export class SqliteLeaseBroker {
    * the transaction fails, SQLite rollback preserves the previous registry.
    */
   reloadRegistry(newRegistry, now) {
-    this.#assertNondecreasingTime(now);
     this.#validateRegistry(newRegistry);
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       const activeLeases = this.#db.prepare("SELECT count(*) AS count FROM leases WHERE expires_at > ?").get(now);
       if (activeLeases.count > 0) return { status: "denied", reason: "active_leases_exist", count: activeLeases.count };
       const activeTasks = this.#db.prepare("SELECT count(*) AS count FROM pending_tasks WHERE state IN ('waiting','ready','claimed','awaiting_result')").get();
@@ -1344,9 +1357,8 @@ export class SqliteLeaseBroker {
    * which is what a provider recovering mid-drain looks like.
    */
   updateRegistry(candidate, now) {
-    this.#assertNondecreasingTime(now);
     this.#validateRegistry(candidate);
-    return this.#transaction(() => {
+    return this.#at(now, (now) => {
       const summary = { added: [], retired: [], removed: [], restored: [], deferred: [] };
 
       for (const [id, profile] of Object.entries(candidate.profiles)) {
@@ -1501,6 +1513,20 @@ export class SqliteLeaseBroker {
     }
   }
 
+  // An IPC timestamp can predate a sibling's commit while waiting for BEGIN
+  // IMMEDIATE. Sample the controller clock *inside* the lock, once for both
+  // expiry decisions and event times. Explicit clocks remain exact in replay.
+  #at(receivedAt, fn) {
+    return this.#transaction(() => fn(this.#currentTime(receivedAt)));
+  }
+
+  #currentTime(receivedAt) {
+    const floor = this.#eventFloor();
+    const now = this.#transactionClock ? this.#transactionClock() : receivedAt;
+    this.#assertNondecreasingTime(now, Math.max(floor, receivedAt));
+    return now;
+  }
+
   #transaction(fn) {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
@@ -1514,7 +1540,6 @@ export class SqliteLeaseBroker {
   }
 
   #expire(now) {
-    this.#assertNondecreasingTime(now);
     const rows = this.#db.prepare("SELECT * FROM leases WHERE expires_at <= ?").all(now);
     if (rows.length) {
       this.#db.prepare("DELETE FROM leases WHERE expires_at <= ?").run(now);
@@ -1542,10 +1567,13 @@ export class SqliteLeaseBroker {
     return rows.map((row) => row.lease_id);
   }
 
-  #assertNondecreasingTime(now) {
-    if (!Number.isSafeInteger(now) || now < 0) throw new Error("broker time must be a non-negative safe integer");
-    const floor = this.#db.prepare("SELECT at FROM events ORDER BY sequence DESC LIMIT 1").get()?.at;
-    if (floor !== undefined && now < floor) throw new Error("clock_regression_detected");
+  #eventFloor() {
+    return this.#db.prepare("SELECT at FROM events ORDER BY sequence DESC LIMIT 1").get()?.at ?? 0;
+  }
+
+  #assertNondecreasingTime(now, floor = this.#eventFloor()) {
+    if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(floor)) throw new Error("broker time must be a non-negative safe integer");
+    if (now < floor) throw new Error("clock_regression_detected");
   }
 
   #afterLeaseRemoved(lease, now) {

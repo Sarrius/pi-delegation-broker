@@ -89,6 +89,25 @@ test("a stale owner resume binding cannot smuggle terminal error prose from a hi
   assert.doesNotMatch(snapshot.content, /Unread current reports/);
 });
 
+test("after collecting a workflow index only its exact current unread node IDs survive another compaction", () => {
+  const nodes = ["first", "second"].map(id => ({ id, state: "completed", resumeCount: 2, result: { reportTaskId: "wf-" + id } }));
+  const root = job("wf", { kind: "workflow", status: "completed", nodes, resumeCount: 3 });
+  const child = report("wf-first", { logicalId: "wf/first", resumeCount: 2, wakeAt: 10 });
+  const run = (patch = {}) => projection({ jobs: [root], reports: [child], isCollectedWorkflow: (id, generation) => id === "wf" && generation === 3, ...patch });
+  const [snapshot] = run();
+  assert.match(snapshot.content, /wf-first: completed/);
+  assert.doesNotMatch(snapshot.content, /UNTRUSTED_CHILD_PROSE|PRIVATE_RAW_ERROR/);
+  for (const patch of [
+    { reports: [{ ...child, resumeCount: 1 }] }, { reports: [{ ...child, logicalId: "wf/second" }] },
+    { reports: [{ ...child, readAt: 12 }] }, { reports: [{ ...child, taskId: "wf-missing" }] },
+    { jobs: [{ ...root, resumePending: true }] }, { jobs: [{ ...root, status: "running" }] },
+    { jobs: [{ ...root, ownerSessionId: "foreign" }] }, { jobs: [{ ...root, nodes: [{ ...nodes[0], result: {} }] }] },
+    { isCollectedWorkflow: () => false, isLiveReport: () => true }, { reports: [report("wf", { resumeCount: 2 })] },
+    { jobs: [{ ...root, resumeCount: 4 }] },
+    { jobs: [root, job("wf-first", { ownerSessionId: "foreign" })] },
+  ]) assert.deepEqual(run(patch), [owner]);
+});
+
 test("an unavailable owner identity never projects unowned durable state", () => {
   assert.deepEqual(projection({ ownerSessionId: undefined, jobs: [job("unowned", { ownerSessionId: undefined })] }), [owner]);
 });

@@ -145,6 +145,9 @@ export default function controllerProviderProxy(pi: ExtensionAPI): void {
       id: modelId,
       name: `Controller proxy: ${modelId}`,
       reasoning: true,
+      // The upstream model was checked by the controller. Do not let Pi clamp
+      // explicit extended levels on the synthetic IPC model before dispatch.
+      thinkingLevelMap: { xhigh: "xhigh", max: "max" },
       input: inputModalities === "text,image" ? ["text", "image"] : ["text"],
       contextWindow: 200_000,
       maxTokens: Number.isSafeInteger(maxTokens) && maxTokens > 0 ? maxTokens : 8_192,

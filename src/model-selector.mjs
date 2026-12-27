@@ -1,28 +1,12 @@
-/**
- * Controller-owned capability-aware model selection.
- *
- * The selector never names a model to the broker. It names a **capability class** — the
- * profile a task needs — and lets the broker hand back whichever live resource in that class
- * still has capacity. That indirection is what makes delegation survive a changing provider
- * set: when eight accounts are alive the class resolves to a cheap model, when one survives it
- * resolves to whatever that one offers, and the contract itself never changed.
- *
- * Two rules govern the choice, and they are deliberately asymmetric:
- *
- * - **Downward substitution is forbidden.** A class weaker than the task requires is never
- *   selected, even when it is the only thing left. A silently degraded result is worse than an
- *   honest denial.
- * - **Upward substitution is required.** When the closest sufficient class has no usable
- *   resource right now, the selector escalates to a stronger one rather than denying. A
- *   verified result is the requirement; efficiency is learned from observed consumption.
- *
- * The selector is controller-only. It reads a registry snapshot and an optional live
- * availability snapshot; it never mutates either, never calls a provider, and never reaches a
- * child.
- */
+/** Controller-only selection. Compare every sufficient route before pinning
+ * a profile and effort. Reselect on a fresh snapshot after exclusions. */
 
+import { createHash } from 'node:crypto';
 import { preferenceMatches, taskModelTier } from "./model-preferences.mjs";
-import { meetsQualityFloor, qualityForModel, QUALITY_TIERS } from "./model-quality-catalog.mjs";
+import { effectiveThinkingLevel } from './model-thinking-policy.mjs';
+import { THINKING_LEVELS } from './child-contract.mjs';
+import { orderByTask } from "./model-criteria.mjs";
+import { meetsQualityFloor, qualityForModel } from "./model-quality-catalog.mjs";
 import { apexAdmissionAllows, apexAdmissionKind } from "./apex-admission.mjs";
 import { baseRouteProvider, evaluateRouteEligibility, modelPolicyGeneration } from "./model-provenance-policy.mjs";
 
@@ -119,12 +103,7 @@ export function deriveTaskRequirement(taskDescription, constraints = {}) {
   });
 }
 
-/**
- * Normalize the optional live availability snapshot (see SqliteLeaseBroker#inventory) into a
- * lookup. Without it every resource is treated as usable, which is right for a pure
- * registry-shape question and wrong for a routing decision — so callers that route should pass
- * one.
- */
+/** A missing snapshot is useful for registry-only queries, not live routing. */
 function availabilityIndex(availability) {
   const index = new Map();
   if (availability === undefined) return index;
@@ -152,29 +131,8 @@ function usable(resourceId, live, { now, requireObservedInventory, resourceConfi
   return true;
 }
 
-/**
- * Cold-start ordering without a price table. A published price is not something this broker can
- * verify it ever paid, so it is not a criterion here; the closest sufficient quality class is.
- * Spending a frontier model on cheap-tier work is the inefficiency that actually shows up in the
- * measure the controller does own — tokens, latency and attempts — and once verified receipts
- * exist the learned ranker overrides this ordering anyway.
- */
-function qualityFit(resource, id, modelTier, generation) {
-  const identity = resource?.model ?? parseResourceModel(id);
-  const quality = identity && qualityForModel({ ...identity, generation });
-  if (quality === undefined) return Number.POSITIVE_INFINITY;
-  return Math.abs(QUALITY_TIERS[quality] - (QUALITY_TIERS[modelTier] ?? QUALITY_TIERS.standard));
-}
 
-/**
- * Rank the usable resources of one capability class. Observed availability precedes cold-start
- * quality fit; once controller receipts exist, measured efficiency supplies the final ordering.
- */
-/**
- * Normalize the optional currency map (see provider-probe#buildCurrencyMap) into a lookup.
- * A legacy resource is never selected while anything current can serve the task; only when
- * the entire current fleet is unusable does it become a visible last resort.
- */
+/** Legacy fallback is only available outside governed production routing. */
 function currencyIndex(currency) {
   const index = new Map();
   if (currency === undefined || currency === null) return index;
@@ -184,15 +142,7 @@ function currencyIndex(currency) {
   return index;
 }
 
-/**
- * Live pool pressure for providers that meter several independent pools under one account.
- *
- * The facts come from pi-multi-account's usage snapshots (see pool-state.mjs). This is a
- * capacity rule, not a quota forecast: a subscription pool is prepaid, so a lease started at the
- * very top of a pool buys a likely 429 and — worse — a capacity-group cooldown that would bench
- * everything else drawing on the same account. The threshold is deliberately high; a missing
- * fact means "no evidence" and changes nothing.
- */
+/** Per-pool pressure from pi-multi-account. Missing evidence is not exhaustion. */
 export const POOL_PRESSURE_PERCENT = 98;
 
 function poolIndex(pools) {
@@ -213,34 +163,31 @@ export function poolBlocksWork(fact, now = Date.now()) {
     && Number.isFinite(resetAt) && resetAt > now;
 }
 
-function rankResources(entries, learnedRanker, capabilities, modelTier, rankingOptions) {
-  const baseline = [...entries].sort((left, right) => {
-    const confidence = (CONFIDENCE_RANK[left.resource.confidence] ?? 3) - (CONFIDENCE_RANK[right.resource.confidence] ?? 3);
-    if (confidence !== 0) return confidence;
-    // During the explicit legacy fallback, prefer the newest legacy generation. In normal
-    // routing all entries are current already, so this is a no-op.
-    const generation = (left.generation ?? 0) - (right.generation ?? 0);
-    if (generation !== 0) return generation;
-    const leftFit = qualityFit(left.resource, left.id, modelTier, left.generation);
-    const rightFit = qualityFit(right.resource, right.id, modelTier, right.generation);
-    if (leftFit !== rightFit) return leftFit - rightFit;
-    return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+function rankResources(entries, learnedRanker, capabilities, rankingOptions, governed, evidence) {
+  const baseline = [...entries].sort((a,b) => {
+    const confidence = (CONFIDENCE_RANK[a.resource.confidence] ?? 3) - (CONFIDENCE_RANK[b.resource.confidence] ?? 3);
+    // Only the ungoverned, capability-only library fallback has a notion of cheapest profile.
+    const fallback = governed
+      ? Number(a.provenance?.billingPool === 'native_metered') - Number(b.provenance?.billingPool === 'native_metered')
+      : a.profile.extra - b.profile.extra || (a.generation ?? 0) - (b.generation ?? 0);
+    return confidence || fallback || a.tie.localeCompare(b.tie) || a.id.localeCompare(b.id);
   });
+  if (evidence) orderByTask(baseline,{...evidence,capabilities});
   if (typeof learnedRanker !== "function") return baseline;
   let ordered;
-  try { ordered = learnedRanker({ resourceIds: baseline.map((entry) => entry.id), capabilities, ...rankingOptions }); } catch { return baseline; }
-  if (!Array.isArray(ordered) || ordered.length !== baseline.length || new Set(ordered).size !== baseline.length
-    || ordered.some((id) => !baseline.some((entry) => entry.id === id))) return baseline;
+  try {
+    ordered = learnedRanker({resourceIds:baseline.map(e => e.id), capabilities,
+      efforts:new Map(baseline.map(e => [e.id,effectiveThinkingLevel(e.resource.model ?? parseResourceModel(e.id), e.thinking)])),
+      ...rankingOptions});
+  } catch { return baseline; }
+  if (!Array.isArray(ordered) || ordered.length !== baseline.length) return baseline;
   const positions = new Map(ordered.map((id, index) => [id, index]));
+  if (positions.size !== baseline.length || baseline.some(e => !positions.has(e.id))) return baseline;
+  if (ordered[0] !== baseline[0].id) entries.find(e => e.id === ordered[0]).basis = "local_ranker";
   return baseline.sort((left, right) => positions.get(left.id) - positions.get(right.id));
 }
 
-/**
- * Order candidate classes weakest-sufficient first. A class only qualifies if it supports every
- * required capability, so walking this order and taking the first with a usable resource
- * implements both rules at once: never weaker than required, escalate when the cheap tier is
- * empty.
- */
+/** Capabilities are requirements, not negative evidence about a more versatile model. */
 function candidateProfiles(registry, required) {
   const candidates = [];
   for (const [id, profile] of Object.entries(registry.profiles ?? {})) {
@@ -289,14 +236,8 @@ function buildBudget(constraints, { effectCapable = false } = {}) {
   });
 }
 
-/**
- * Select the closest sufficient quality contract for a task, then learn measured efficiency.
- *
- * Returns `{action:"allow", contract, expectedModel, selection, alternatives}` or
- * `{action:"deny", reason}`. `alternatives` lists the remaining ranked classes so a caller that
- * hits `denied_capacity` can retry one tier up without re-deriving the requirement.
- */
-export function selectModelForTask({ taskDescription, registry, constraints = {}, availability, currency, pools, preferences, learnedRanker, enforceQuality = false, enforceProvenance = false, now } = {}) {
+/** Compare all sufficient routes, then pin one profile and effort for the lease. */
+export function selectModelForTask({ taskDescription, registry, constraints = {}, availability, currency, pools, preferences, modelEvidence, learnedRanker, enforceQuality = false, enforceProvenance = false, now } = {}) {
   if (!registry?.profiles || !registry?.resources) throw new Error("selectModelForTask requires a broker registry");
   if (constraints !== undefined && (typeof constraints !== "object" || constraints === null || Array.isArray(constraints))) {
     throw new Error("selectModelForTask constraints must be an object");
@@ -334,15 +275,19 @@ export function selectModelForTask({ taskDescription, registry, constraints = {}
   if (modelTier === "apex" && !admissionMode) return deny("apex requires controller admission");
   const preferenceEntries = preferences?.tiers?.[modelTier] ?? [];
 
+  const thinking = constraints.routingRequestedThinking ?? 'off';
+  const auto = constraints.routingThinkingMode === 'auto' && thinking === 'off' && !constraints.jevActivePreference;
+  const eligibleEfforts = new Set();
   let sawLegacy = false;
   let poolExcluded = false;
   const buildTiers = (includeLegacy, userOnly = false) => {
-    const tiers = [];
+    const entries = [];
     for (const profile of profiles) {
-      const entries = [];
       for (const [id, resource] of Object.entries(registry.resources)) {
         if (resource?.profile !== profile.id) continue;
         if (excluded.has(id)) continue;
+        // Request constraints may narrow, never replace, the owner boundary.
+        if (preferences?.allowedProviders && !preferences.allowedProviders.includes(resource.model?.provider)) continue;
         if (allowedProviders && !allowedProviders.has(resource.model?.provider ?? id)) continue;
         const identity = resource.model ?? parseResourceModel(id);
         const quality = qualityForModel(identity);
@@ -375,8 +320,9 @@ export function selectModelForTask({ taskDescription, registry, constraints = {}
           if (!includeLegacy) { sawLegacy = true; continue; }
         }
         const group = registry.capacityGroups?.[resource.capacityGroup];
+        if (enforceProvenance && Array.isArray(availability) && !live.has(id)) continue;
         if (!usable(id, live.get(id), {
-          now,
+          now:evaluationNow,
           requireObservedInventory,
           resourceConfidence: resource.confidence,
           groupConfidence: group?.confidence,
@@ -387,54 +333,73 @@ export function selectModelForTask({ taskDescription, registry, constraints = {}
           poolExcluded = true;
           continue;
         }
-        entries.push({ id, resource, generation: fact?.generation, provenance });
+        const supported = resource.catalog?.efforts?.supported;
+        if (supported && !supported.includes(thinking)) {
+          for (const level of supported) eligibleEfforts.add(level);
+          continue;
+        }
+        // Stable per-task tie break, one identity per model even with many accounts.
+        const tie = enforceProvenance && !userOnly && !requiredIdentity && !admissionMode
+          ? createHash('sha256').update(JSON.stringify([constraints.promptDigest,provenance.baseProvider,identity.modelId])).digest('hex') : '';
+        entries.push({ id, resource, generation: fact?.generation, provenance, profile, thinking, tie });
       }
-      if (entries.length === 0) continue;
-      tiers.push(Object.freeze({
-        profile: profile.id,
-        supports: Object.freeze([...profile.supports]),
-        // A class spanning several accounts can absorb one dying; a class living in one account
-        // cannot. Surfacing it lets a caller prefer breadth when throughput matters.
-        capacityGroups: Object.freeze([...new Set(entries.map((entry) => entry.resource.capacityGroup))]),
-        resources: Object.freeze(rankResources(entries, userOnly || admissionMode ? undefined : learnedRanker, requirement.capabilities, modelTier, {context: constraints.learningContext})
-          .sort((left, right) => {
-            // inherit_model means “use what is demonstrably working for the parent”, then keep
-            // sibling subscription accounts as recovery capacity. Alphabetic slot ordering sent
-            // an account-5 parent to stale account-2/3 and spent both bounded attempts on 429s.
-            if (requiredIdentity && allowSiblingAccounts) {
-              const exactRank = (entry) => {
-                const model = entry.resource.model ?? parseResourceModel(entry.id);
-                return model?.provider === requiredIdentity.provider ? 0 : 1;
-              };
-              const inheritedOrder = exactRank(left) - exactRank(right);
-              if (inheritedOrder !== 0) return inheritedOrder;
-            }
-            if (!admissionMode) return 0;
-            const anchor = constraints.apexAnchor ?? { modelId: "gpt-6-astra" };
-            const priority = (entry) => {
-              const model = entry.resource.model ?? parseResourceModel(entry.id);
-              if (model.modelId === anchor.modelId) return 0;
-              return model.modelId.startsWith(anchor.modelId.startsWith("gpt-") ? "gpt-" : "claude-") ? 1 : 2;
-            };
-            return priority(left) - priority(right);
-          }).map((entry) => Object.freeze({
-          resourceId: entry.id,
-          capacityGroup: entry.resource.capacityGroup,
-          confidence: entry.resource.confidence,
-          ...(entry.generation !== undefined ? { generation: entry.generation } : {}),
-          ...(entry.resource.model ? { model: Object.freeze({ ...entry.resource.model }) } : {}),
-          ...(entry.provenance ? { provenance: Object.freeze({ ...entry.provenance }) } : {}),
-        }))),
-      }));
     }
-    return tiers;
+    if (!entries.length) return [];
+    const ranked = rankResources(entries, userOnly || admissionMode ? undefined : learnedRanker,
+      requirement.capabilities, {context: constraints.learningContext,
+        ...(constraints.allowExploration && !requiredIdentity ? {selectionId:constraints.taskId, explore:true} : {})},
+      enforceProvenance || enforceQuality, admissionMode || constraints.jevActivePreference ? undefined : {
+        modelEvidence, now:evaluationNow, taskClass:constraints.routingTaskClass, thinking, auto, tier:modelTier,
+        explicitFrontier:constraints.modelTier === 'frontier',
+      }).sort((left, right) => {
+      // inherit_model means “use what is demonstrably working for the parent”, then keep
+      // sibling subscription accounts as recovery capacity. Alphabetic slot ordering sent
+      // an account-5 parent to stale account-2/3 and spent both bounded attempts on 429s.
+      if (requiredIdentity && allowSiblingAccounts) {
+        const exactRank = (entry) => {
+          const model = entry.resource.model ?? parseResourceModel(entry.id);
+          return model?.provider === requiredIdentity.provider ? 0 : 1;
+        };
+        const inheritedOrder = exactRank(left) - exactRank(right);
+        if (inheritedOrder !== 0) return inheritedOrder;
+      }
+      if (!admissionMode) return 0;
+      const anchor = constraints.apexAnchor ?? { modelId: "gpt-6-astra" };
+      const priority = (entry) => {
+        const model = entry.resource.model ?? parseResourceModel(entry.id);
+        if (model.modelId === anchor.modelId) return 0;
+        return model.modelId.startsWith(anchor.modelId.startsWith("gpt-") ? "gpt-" : "claude-") ? 1 : 2;
+      };
+      return priority(left) - priority(right);
+    });
+    // Keep only contiguous runs. For A1 > B2 > A3 a busy A1 must not
+    // let the broker lease A3 before considering the other profile B2.
+    const runs = [];
+    for (const entry of ranked) {
+      const first = runs.at(-1)?.[0];
+      if (first?.profile !== entry.profile || first.thinking !== entry.thinking) runs.push([]);
+      runs.at(-1).push(entry);
+    }
+    return runs.map(members => Object.freeze({
+      profile: members[0].profile.id,
+      supports: Object.freeze([...members[0].profile.supports]),
+      capacityGroups: Object.freeze([...new Set(members.map(entry => entry.resource.capacityGroup))]),
+      resources: Object.freeze(members.map(entry => Object.freeze({
+        resourceId: entry.id,
+        capacityGroup: entry.resource.capacityGroup,
+        confidence: entry.resource.confidence,
+        ...(auto && entry.thinking !== 'off' ? {autoThinking:entry.thinking} : {}),
+        ...(entry.comparison ? {comparison:entry.comparison} : {}),
+        ...(entry.basis ? {basis:entry.basis} : {}),
+        ...(entry.protocol ? {protocol:entry.protocol} : {}),
+        ...(entry.generation !== undefined ? { generation: entry.generation } : {}),
+        ...(entry.resource.model ? { model: Object.freeze({ ...entry.resource.model }) } : {}),
+        ...(entry.provenance ? { provenance: Object.freeze({ ...entry.provenance }) } : {}),
+      }))),
+    }));
   };
 
-  // First pass: current generations only. Legacy models (glm-4.x beside glm-5.3, gpt-4 beside
-  // gpt-5.6, davinci beside anything) do not exist as far as this pass is concerned.
-  // Explicit user policy wins whenever it has a current, live route. Empty standard/cheap
-  // lists deliberately mean "let the controller decide". If every chosen route is unavailable,
-  // fall back to automatic selection rather than stranding work on a user preference.
+  // An explicit pool never widens under governed routing.
   let preferenceSource = preferenceEntries.length > 0 ? "user" : "auto";
   let tiers = buildTiers(false, preferenceEntries.length > 0);
   if (tiers.length === 0 && preferenceEntries.length > 0 && !enforceProvenance) {
@@ -451,22 +416,19 @@ export function selectModelForTask({ taskDescription, registry, constraints = {}
   }
 
   if (tiers.length === 0) {
+    if (eligibleEfforts.size) {
+      const levels = THINKING_LEVELS.filter(level => eligibleEfforts.has(level));
+      const requested = THINKING_LEVELS.includes(thinking) ? thinking : "unknown";
+      return deny(`no eligible route supports the requested reasoning effort ${requested}. Supported ${levels.join(" ")}`);
+    }
+    if (preferences?.allowedProviders) return deny("no eligible route within the owner provider allowlist");
     if (requiredIdentity) return deny("inherited model has no current eligible account route");
     if (enforceProvenance && preferenceEntries.length > 0) return deny("explicit model pool has no current eligible route");
     if (enforceProvenance) return deny("no current subscription native resource serves the required capabilities");
     return deny("no live resource with measured or observed inventory serves the required capabilities");
   }
 
-  let chosen = tiers[0];
-  if (constraints.allowExploration === true && typeof learnedRanker === 'function' && preferenceSource !== 'user' && !admissionMode) {
-    const ids=chosen.resources.map(entry=>entry.resourceId);
-    try {
-      const ranked=learnedRanker({resourceIds:ids,capabilities:requirement.capabilities,context:constraints.learningContext,selectionId:constraints.taskId,explore:true});
-      if(Array.isArray(ranked) && ranked.length===ids.length && new Set(ranked).size===ids.length && ranked.every(id=>ids.includes(id))) {
-        chosen={...chosen,resources:[...chosen.resources].sort((a,b)=>ranked.indexOf(a.resourceId)-ranked.indexOf(b.resourceId))};
-      }
-    } catch { /* historical learning never widens eligibility or prevents dispatch */ }
-  }
+  const chosen = tiers[0];
   const preferred = chosen.resources[0];
   const expectedModel = preferred.model ?? parseResourceModel(preferred.resourceId);
   if (!expectedModel) return deny("selected resource carries no provider and model identity");
@@ -493,10 +455,14 @@ export function selectModelForTask({ taskDescription, registry, constraints = {}
       capacityGroup: preferred.capacityGroup,
       confidence: preferred.confidence,
       capabilities: requirement.capabilities,
-      // True whenever a stronger class was taken because the closest sufficient one had
-      // nothing alive. Worth logging: it is the visible symptom of a shrinking provider set.
+      // Additional capabilities on the winning model; not a quality penalty.
       escalated: chosen.supports.length > requirement.capabilities.length,
       candidateCount: chosen.resources.length,
+      eligibleCount: tiers.reduce((n,t) => n+t.resources.length,0),
+      rankingBasis: preferred.basis ?? (requiredIdentity || admissionMode || preferenceSource==='user' ? 'policy' : 'fallback'),
+      ...(preferred.autoThinking ? {autoThinking:preferred.autoThinking} : {}),
+      ...(preferred.comparison ? {comparison:preferred.comparison} : {}),
+      ...(preferred.protocol ? {protocol:preferred.protocol} : {}),
       capacityGroupCount: chosen.capacityGroups.length,
       modelTier,
       ...(admissionMode ? { admissionMode } : {}),
@@ -594,17 +560,8 @@ function defaultDoneWhen(operationClass) {
     : ["Return the requested finding with controller-verifiable evidence references"];
 }
 
-/**
- * Build the launch resolver's `selectContract` callback.
- *
- * `registry` and `availability` may be functions so a caller re-reads them per launch — the
- * provider set changes underneath a long-lived resolver, and a snapshot captured at
- * construction would route against a stale world.
- *
- * The callback reads only `request.capabilityRequest`, never a prompt: the resolver contract is
- * that a launch request carries no raw task text.
- */
-export function createSelectContract({ registry, availability, currency, pools, preferences, learnedRanker, enforceQuality = false, enforceProvenance = false, constraints = {}, now = () => Date.now() } = {}) {
+/** Registry, health, policy and public evidence readers are sampled per selection. */
+export function createSelectContract({ registry, availability, currency, pools, preferences, modelEvidence, learnedRanker, enforceQuality = false, enforceProvenance = false, constraints = {}, now = () => Date.now() } = {}) {
   if (registry === undefined) throw new Error("createSelectContract requires a registry or a registry provider");
   const readRegistry = typeof registry === "function" ? registry : () => registry;
   const readAvailability = typeof availability === "function" ? availability : () => availability;
@@ -628,6 +585,7 @@ export function createSelectContract({ registry, availability, currency, pools, 
       currency: readCurrency(),
       pools: readPools(),
       preferences: readPreferences(),
+      modelEvidence: typeof modelEvidence === 'function' ? modelEvidence() : modelEvidence,
       learnedRanker,
       enforceQuality,
       enforceProvenance,

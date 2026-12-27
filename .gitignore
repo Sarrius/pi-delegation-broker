@@ -16,3 +16,6 @@ provider-failover*.json
 .DS_Store
 *.tgz
 .diag/
+# AI Studio workspace metadata and preview captures are not package sources.
+.aistudio/
+metadata.json

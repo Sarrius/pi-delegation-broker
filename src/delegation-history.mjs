@@ -58,7 +58,7 @@ const TASK_CLASS = new Set(['lookup','summary','research','diagnosis','implement
 const UTILITY = new Set(['used','reworked','redundant','unused']);
 const safeCount = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 function routeDimensions(row) {
-  const match = /^routing-v3:([a-z]+):requested-([a-z]+)$/.exec(row.context ?? '');
+  const match = /^routing-v[34]:([a-z]+):requested-([a-z]+)$/.exec(row.context ?? '');
   const taskClass = match && TASK_CLASS.has(match[1]) ? match[1] : 'unknown';
   const requestedThinking = match && THINKING.has(match[2]) ? match[2] : 'unknown';
   return {

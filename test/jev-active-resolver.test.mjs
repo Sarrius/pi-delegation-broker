@@ -16,13 +16,13 @@ const BRIEF = "Read one code module and explain the branch without modifying any
 const EXTENSION = new URL("./isolated-fake-provider.ts", import.meta.url).pathname;
 const TOKEN = "r".repeat(48);
 
-async function harness({ codexFirst = false, advise, routePreflight, provisionChildAuth, observeAdmittedRoute, observeEngineHandoff, trackImmediateTasks = false } = {}) {
+async function harness({ codexFirst = false, advise, routePreflight, qualifyRoute, provisionChildAuth, observeAdmittedRoute, observeEngineHandoff, trackImmediateTasks = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), "br-jev-active-"));
   const catalog = [
     { provider:"cursor", baseUrl:"https://cursor.example", api:"openai-completions",
       models:[{id:"composer-2.5",name:"Composer",contextWindow:400_000,maxTokens:32_000,reasoning:true,input:["text"]}] },
     { provider:"openai-codex-account-8",baseUrl:"https://codex.example",api:"openai-codex-responses",
-      models:[{id:"gpt-5.6-sol",name:"GPT",contextWindow:400_000,maxTokens:32_000,reasoning:true,input:["text"]}] },
+      models:[{id:"gpt-5.6-sol",name:"GPT",contextWindow:400_000,maxTokens:32_000,reasoning:true,thinkingLevelMap:{low:'low',medium:null,high:'high'},input:["text"]}] },
   ];
   const registry = catalogToBrokerRegistry(catalog,{confidence:"measured"});
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -38,6 +38,7 @@ async function harness({ codexFirst = false, advise, routePreflight, provisionCh
   const resolver=new BrokeredLaunchResolver({socketPath:supervisor.socketPath,controllerToken:TOKEN,
     agentRoot:join(root,"children"),extensionPaths:[EXTENSION],offline:true,selectContract,
     resolveModelForResource:parseResourceModel,
+    qualifyRoute,
     ...(provisionChildAuth ? {provisionChildAuth} : {}),
     ...(observeAdmittedRoute ? {observeAdmittedRoute} : {}),
     ...(observeEngineHandoff ? {observeEngineHandoff} : {}),
@@ -52,12 +53,51 @@ async function harness({ codexFirst = false, advise, routePreflight, provisionCh
     request:(childId,extra={})=>({childId,requestedCwd:root,promptDigest:sha(BRIEF),isolation:"none",schemaRequested:false,
       capabilityRequest:{taskId:`task-${childId}`,taskDescription:BRIEF,operationClass:"observe",
         routingRouteMode:"auto",routingThinkingMode:"auto",routingRequestedThinking:"off",
-        routingTaskClass:"diagnosis",routingBriefComplete:true,modelTier:"frontier",...extra}}),
+        routingTaskClass:"lookup",routingBriefComplete:true,modelTier:"frontier",...extra}}),
     close:async()=>{await supervisor.stop();rmSync(root,{recursive:true,force:true});},
   };
 }
 const answer = (snapshot, values={}) => ({authority:"none",candidateSetDigest:sha(JSON.stringify(snapshot.resourceIds)),
   digest:"a".repeat(64),modelAnswer:"model_1",effortAnswer:"no_recommendation",...values});
+
+test('automatic task effort follows the leased model through preview, qualification and actual handoff',async()=>{
+  const preflights=[],qualified=[];
+  const h=await harness({codexFirst:true,
+    routePreflight:async input=>{preflights.push(input);return {status:'ready'};},
+    qualifyRoute:async input=>{qualified.push(input);return {status:'verified'};}});
+  try {
+    const req=h.request('auto-code',{routingTaskClass:'diagnosis'});
+    const preview=await h.resolver.preview(req);
+    assert.equal(preview.thinking,'high');
+    assert.deepEqual(preview.resourceIds,[G]);
+    assert.equal(qualified.length,0);
+    const decision=await h.resolver.resolve(req);
+    assert.equal(decision.action,'allow',decision.reason);
+    assert.equal(decision.selectedThinking,'high');
+    assert.equal(decision.resource.id,G);
+    assert.equal(h.calls(),0, 'an off-only advisor cannot override non-off automatic thinking');
+    assert.deepEqual(qualified.map(c=>[c.resourceId,c.thinking]),[[G,'high']]);
+    assert.ok(preflights.length>=3);
+    assert.ok(preflights.every(c=>c.requestedThinking==='high'));
+    await decision.policy.onBeforeChildAbandoned();
+  } finally { await h.close(); }
+});
+
+test('post-lease effort drift releases the lease and retries another live model',async()=>{
+  let checks=0;
+  const h=await harness({codexFirst:true,routePreflight:async ({resourceId,requestedThinking})=>
+    resourceId===G && requestedThinking==='high' && ++checks>1
+      ? {status:'unavailable',reason:'reasoning_effort_unsupported'} : {status:'ready'}});
+  try {
+    h.disable();
+    const result=await h.resolver.resolve(h.request('changed',{routingTaskClass:'review'}));
+    assert.equal(result.action,'allow',result.reason);
+    assert.equal(result.resource.id,C);
+    assert.equal(result.selectedThinking,undefined);
+    assert.equal(h.supervisor.inventory().find(row=>row.resourceId===G).activeLeases,0);
+    await result.policy.onBeforeChildAbandoned();
+  } finally {await h.close();}
+});
 
 test("active model choice is launch-only and can lease only a fresh same-tier selected identity",async()=>{
   const h=await harness({advise:(snapshot)=>answer(snapshot,{model:{provider:"openai-codex",modelId:"gpt-5.6-sol"}})});

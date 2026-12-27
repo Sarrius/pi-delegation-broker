@@ -22,14 +22,16 @@ export class RouteQualification {
   }
   async check(id,{signal,thinking='off',fresh=false}={}) {
     if(this.#stop.signal.aborted || signal?.aborted) return unknown('cancelled');
-    // An admission requiring fresh availability must never join a cache-eligible
-    // inventory request. Coalesce only checks with the same freshness contract.
     const key=JSON.stringify([id,thinking,fresh]);
-    // Joined callers cannot cancel another owner's check. They may stop waiting independently.
-    let pending=this.#pending.get(key);
-    if(!pending) {
+    // Inventory may join an admission's stricter check, never the reverse. If
+    // inventory started first, wait for its compatibility proof before running
+    // the independent fresh probe. Do not hold a semaphore slot while waiting.
+    const other=this.#pending.get(JSON.stringify([id,thinking,!fresh]));
+    let pending=this.#pending.get(key) ?? (!fresh ? other : undefined);
+    if(!pending || pending.controller.signal.aborted) {
       const controller=new AbortController();
-      pending={controller,waiters:0,promise:this.#check(id,thinking,fresh,controller.signal)};
+      const prior=fresh ? other?.promise : undefined;
+      pending={controller,waiters:0,promise:this.#check(id,thinking,fresh,controller.signal,prior)};
       this.#pending.set(key,pending);
       const owned=pending;
       void pending.promise.finally(()=>{if(this.#pending.get(key)===owned)this.#pending.delete(key);}).catch(()=>{});
@@ -47,11 +49,13 @@ export class RouteQualification {
       if(--pending.waiters===0)pending.controller.abort();
     }
   }
-  async #check(id,thinking,fresh,callerSignal) {
+  async #check(id,thinking,fresh,callerSignal,prior) {
     const signal=AbortSignal.any([this.#stop.signal,callerSignal,AbortSignal.timeout(120_000)]);
     let release;
     const key=this.#key(id,thinking);
     try {
+      if(prior) await this.#bounded(prior,signal);
+      signal.throwIfAborted();
       release=await this.#slots.acquire(signal);
       if(!this.#health(id)) return unknown('route_not_admissible');
       const preflight=await this.#bounded(this.#preflight({resourceId:id,requestedThinking:thinking,signal}),signal);
@@ -88,7 +92,11 @@ export class RouteQualification {
         compatibilityCheckedAt:compatible?previous.compatibilityCheckedAt:this.#now()}
         :{status:evidence?.status==='failed'?'failed':'unknown',reason:safeReason(evidence?.reason)},
         fingerprint,verified?(compatible?previous.compatibleUntil:this.#now()+600_000):0);
-    } catch {return this.#record(key,{status:'unknown',reason:signal.aborted?'check_cancelled_or_timed_out':'qualification_failed'},undefined,0);}
+    } catch {
+      // A withdrawn waiter owns no observation; it cannot revoke a sibling's proof.
+      if(callerSignal.aborted || this.#stop.signal.aborted)return unknown('cancelled');
+      return this.#record(key,{status:'unknown',reason:signal.aborted?'check_cancelled_or_timed_out':'qualification_failed'},undefined,0);
+    }
     finally {release?.();}
   }
   #record(key,value,fingerprint,compatibleUntil) {

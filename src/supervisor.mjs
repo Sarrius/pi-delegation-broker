@@ -253,6 +253,7 @@ export class SingleHostBrokerSupervisor {
       rejectUnsafeExistingFile(this.databasePath, "database");
       this.#broker = new SqliteLeaseBroker({
         path: this.databasePath,
+        transactionClock: Date.now,
         registry: this.#registry,
         ...(this.#verificationReceiptVerifier === undefined ? {} : { verificationReceiptVerifier: this.#verificationReceiptVerifier }),
         ...(this.#resourceRanker === undefined ? {} : { resourceRanker: this.#resourceRanker }),

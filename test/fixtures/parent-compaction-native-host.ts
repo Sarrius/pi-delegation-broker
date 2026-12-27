@@ -40,11 +40,17 @@ const tool = (stream: any, model: any, name: string, args: any) => emit(stream, 
 
 export default function parentCompactionNativeHost(pi: any) {
   const scenario = process.env.COMPACTION_SCENARIO!;
+  const midTurn = scenario === "threshold-workflow";
   const resultPath = process.env.COMPACTION_RESULT!;
   const state = join(process.env.HOME!, ".pi", "agent", "delegation-broker");
   const ownedPath = join(process.env.HOME!, "owned.txt");
   let releaseChild: () => void;
   const childGate = new Promise<void>((resolve) => { releaseChild = resolve; });
+  let releaseSecond: () => void;
+  const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
+  const independentPath = join(process.env.HOME!, "independent.txt");
+  if (midTurn) writeFileSync(independentPath, "independent progress ".repeat(64));
+  let summarizing = false;
   let taskId: string | undefined, overflowEmitted = false, ownershipProbeEmitted = false;
   const evidence: any = { scenario, childRequests: 0, childAborts: 0, compactions: 0, ownerStarts: 0, wakeStarts: 0, collected: 0, ownerHandled: false, providerErrors: [], childSessionIds: [] };
   function save() { writeFileSync(`${resultPath}.tmp`, JSON.stringify(evidence), { mode: 0o600 }); renameSync(`${resultPath}.tmp`, resultPath); }
@@ -56,6 +62,24 @@ export default function parentCompactionNativeHost(pi: any) {
     evidence.compactions++;
     evidence.reason = event.reason;
     evidence.compactionBusy = !ctx.isIdle();
+    if (midTurn) {
+      assert.equal(event.reason, "threshold");
+      assert.ok(evidence.compactions <= 2);
+      if (evidence.compactions === 1) {
+        await until(() => evidence.childRequests === 1, event.signal);
+        evidence.beforeJob = currentJob();
+        assert.equal(evidence.beforeJob.status, "running");
+        releaseChild!();
+        // One real RPC child finishes during compaction; a different one must
+        // remain active across the native checkpoint and the next parent turn.
+        await until(() => evidence.childRequests === 2, event.signal);
+        evidence.reportDuringCompaction = currentJob().nodes[0].state === "completed";
+      } else {
+        assert.ok(Number.isSafeInteger(currentReport()?.readAt), "the workflow index was collected before this cut");
+      }
+      summarizing = true; save();
+      return; // exercise native generation rather than returning a custom checkpoint
+    }
     await until(() => evidence.childRequests === 1, event.signal);
     evidence.beforeJob = currentJob();
     assert.equal(evidence.beforeJob.status, "running");
@@ -84,7 +108,14 @@ export default function parentCompactionNativeHost(pi: any) {
       tokensBefore: event.preparation.tokensBefore,
     } };
   });
-  pi.on("session_compact", (_event: any, ctx: any) => { evidence.savedHookBusy = !ctx.isIdle(); save(); });
+  pi.on("session_compact", (_event: any, ctx: any) => {
+    summarizing = false;
+    if (midTurn) {
+      evidence.saved = (evidence.saved ?? 0) + 1;
+      assert.ok(!_event.fromExtension && !_event.compactionEntry.summary.includes(taskId!));
+    }
+    evidence.savedHookBusy = !ctx.isIdle(); save();
+  });
   pi.on("session_compact_failed", (event: any) => { evidence.compactionFailure = { aborted: event.aborted, errorMessage: event.errorMessage }; save(); });
 
   const model = { id: "claude-sonnet-4-6", name: "Offline native child", reasoning: false, input: ["text"], contextWindow: 200_000, maxTokens: 8192, cost: zeroCost };
@@ -102,7 +133,7 @@ export default function parentCompactionNativeHost(pi: any) {
           evidence.childStartedAt = Date.now(); save();
           const onAbort = () => { evidence.childAborts++; save(); };
           options?.signal?.addEventListener("abort", onAbort, { once: true });
-          try { await childGate; options?.signal?.throwIfAborted(); }
+          try { await (midTurn && evidence.childRequests === 2 ? secondGate : childGate); options?.signal?.throwIfAborted(); }
           finally { options?.signal?.removeEventListener("abort", onAbort); }
           evidence.childCompletedAt = Date.now(); save();
           text(stream, model, CHILD);
@@ -117,6 +148,9 @@ export default function parentCompactionNativeHost(pi: any) {
       const stream = createAssistantMessageEventStream();
       queueMicrotask(async () => {
         try {
+          if (midTurn && summarizing) {
+            text(stream, model, "A deliberately lossy checkpoint. No task or result identifiers."); return;
+          }
           const messages = context.messages ?? [];
           const allText = messages.map((m: any) => textOf(m.content)).join("\n");
           const lastUser = [...messages].reverse().find((m: any) => m.role === "user");
@@ -128,6 +162,43 @@ export default function parentCompactionNativeHost(pi: any) {
           if (textOf(lastUser?.content).includes("NEW_OWNER_INTENT")) {
             evidence.ownerHandled = true; evidence.ownerHandledAt = Date.now(); save();
             await delay(350); text(stream, model, "NEW_OWNER_HANDLED"); return;
+          }
+          if (midTurn && evidence.taskId) {
+            const snapshot = messages.map((m: any) => textOf(m.content)).find((s: string) => s.startsWith(CONTEXT)) ?? "";
+            const cut = () => emit(stream, model, [{ type: "toolCall", id: "cut-" + evidence.compactions, name: "read", arguments: { path: independentPath } }], "toolUse", 63_500);
+            if (lastTool?.toolName === "delegate_collect") {
+              assert.equal(lastTool.isError, false);
+              evidence.collected++;
+              if (evidence.collected === 1) {
+                assert.ok(textOf(lastTool.content).includes(taskId!)); save(); cut(); return;
+              }
+              assert.ok(textOf(lastTool.content).includes(CHILD));
+              if (evidence.collected === 3) { evidence.afterJob = currentJob(); save(); text(stream, model, DONE); return; }
+            }
+            if (evidence.compactions === 1) {
+              if (evidence.ready) {
+                assert.ok(snapshot.includes(taskId + ": completed"), "live terminal report absent from current parent turn");
+                assert.equal(currentReport().wakeAt, null); tool(stream, model, "delegate_collect", { taskId }); return;
+              }
+              assert.ok(snapshot.includes(taskId! + "/two") && snapshot.includes("INDEPENDENT_PARENT_WORK"), "missing active second node in fresh snapshot");
+              if (!ownershipProbeEmitted) {
+                assert.equal(lastTool?.toolName, "read");
+                assert.ok(!messages.some((m: any) => !textOf(m.content).startsWith(CONTEXT) && textOf(m.content).includes(taskId!)), "history cannot leak assignment IDs across the cut");
+                evidence.activeContextRecovered = true; ownershipProbeEmitted = true; save();
+                tool(stream, model, "write", { path: ownedPath, content: "MUST_NOT_BE_WRITTEN" }); return;
+              }
+              assert.equal(lastTool?.toolName, "write"); assert.equal(lastTool.isError, true);
+              assert.match(textOf(lastTool.content), /owned|owns|delegat/i);
+              evidence.ownershipStillBlocked = true; save(); releaseSecond!();
+              await until(() => currentReport()?.status === "completed");
+              tool(stream, model, "read", { path: independentPath }); evidence.ready = true; return;
+            }
+            assert.equal(evidence.compactions, 2);
+            const ids = [...snapshot.matchAll(/^- ([A-Za-z0-9._-]+): completed$/gm)].map((m) => m[1]);
+            assert.equal(ids.length, 3 - evidence.collected, "unread node reports must remain discoverable after losing the workflow index");
+            assert.ok(ids.every(id => id === taskId + "-one" || id === taskId + "-two"));
+            if (evidence.collected === 1) assert.ok(!messages.some((m: any) => !textOf(m.content).startsWith(CONTEXT) && textOf(m.content).includes(taskId!)));
+            emit(stream, model, [{ type: "toolCall", id: "collect-" + evidence.collected, name: "delegate_collect", arguments: { taskId: ids[0] } }], "toolUse"); return;
           }
           if (lastTool?.toolName === "delegate_collect") {
             assert.ok(textOf(lastTool.content).includes(taskId!), "collect must return the original report");
@@ -160,6 +231,9 @@ export default function parentCompactionNativeHost(pi: any) {
             assert.ok(taskId, textOf(lastTool.content));
             evidence.taskId = taskId; save();
             await until(() => evidence.childRequests === 1);
+            if (midTurn) {
+              emit(stream, model, [{ type: "toolCall", id: "cut-0", name: "read", arguments: { path: independentPath } }], "toolUse", 63_500); return;
+            }
             if (scenario === "overflow-active" && !overflowEmitted) {
               overflowEmitted = true;
               emit(stream, model, [], "error", 8, "maximum context length exceeded"); return;
@@ -169,7 +243,11 @@ export default function parentCompactionNativeHost(pi: any) {
           const work = { taskClass: "lookup", deliverable: "Return the offline child marker", benefit: "Independent compaction regression", parentWork: "INDEPENDENT_PARENT_WORK", maxAttempts: 1, ownedPaths: [ownedPath] };
           const acceptance = [{ id: "answer-equals", content: CHILD }];
           const request = { task: `Return exactly ${CHILD}.`, work, acceptance, tier: "standard", thinking: "off" };
-          if (scenario === "workflow") tool(stream, model, "delegate_workflow", { nodes: [{ id: "one", ...request }], idempotencyKey: "compaction-workflow", deadlineMs: 60_000 });
+          if (midTurn) tool(stream, model, "delegate_workflow", { concurrency: 1, nodes: [
+            { id: "one", ...request, work: { ...work, ownedPaths: [ownedPath + ".first"] } },
+            { id: "two", ...request, task: "Independently check fixture two. " + request.task, work: { ...work, deliverable: "Check fixture two" } },
+          ], idempotencyKey: "mid-turn-workflow", deadlineMs: 60_000 });
+          else if (scenario === "workflow") tool(stream, model, "delegate_workflow", { nodes: [{ id: "one", ...request }], idempotencyKey: "compaction-workflow", deadlineMs: 60_000 });
           else tool(stream, model, "delegate", { ...request, idempotencyKey: "compaction-task", deadlineMs: 60_000 });
         } catch (error) { evidence.providerErrors.push(String(error)); save(); emit(stream, model, [], "error", 8, String(error)); }
       });

@@ -10,17 +10,11 @@ trusted controller → signed registry → SQLite lease broker → scoped Unix-s
 
 The Pi extension owns its native provider adapter and uses Agent Pi's model registry, provider runtime and authentication APIs directly. It keeps credentials in the parent while children receive a scoped IPC route. No other extension is required to initialize this path. The low-level library additionally supports explicitly injected transports; a missing transport fails closed.
 
-## Requirements
-
-Node.js 26+ and Pi 1.4+ are required. Pi provides the declared runtime peers;
-the clean-CI development host is pinned to Pi 1.4.0. Restart Pi after upgrading
-extension source modules; an already-running process keeps its loaded version.
-
 ## Status
 
 This package is publishable as an **`alpha` research artifact**, not a production broker. Its API, file schema and lifecycle hooks may change before `1.0.0`.
 
-Validated locally on Node 26 with deterministic transports, native-provider tests, and owner-authorized fresh-process Cursor canaries. The native canary completed a credentialless child read and isolated `propose_patch`/controller `npm-test` flow on `cursor/claude-4-sonnet`; the child had no `auth.json` and the broker had no leaked lease. These bounded checks are evidence for the path, not unattended or general production approval. The fake transport is opt-in from `@sars267/pi-delegation-broker/testing` and must never be wired to a real model route.
+This release uses offline tests with real Pi processes and scripted providers. They verify integration, not live quota, task quality or production readiness. The fake transport is opt-in from `@sars267/pi-delegation-broker/testing`; never wire it to a real route.
 
 ## Core principle: use available resources, recover automatically
 
@@ -28,9 +22,23 @@ Use currently available, suitable, authorized resources; continue with eligible 
 
 ## Delegation decisions and evidence
 
-New delegations declare the child's result and the parent's independent work in `work`. Small tasks stay local; default workflow concurrency is two and planned children default to three physical route attempts. **Connected is not ready:** before the first owner task, each offered route must pass an isolated synthetic child that reads a random challenge, returns its exact contents and round-trips a durable report. `delegate_inventory` and the automatic parent roster expose only qualified ready rows; failed, busy, excluded and unchecked routes are separate diagnostics. Ordinary Enter builds that roster synchronously from unexpired cached evidence without waiting for startup, catalog refresh or inference; an empty cache is not an availability verdict. After the user message is visible, a deferred single-flight background pass refreshes the catalog and prepares eligible routes (at most one pass per 30 seconds, 180-second deadline, cancelled on shutdown). This preserves automatic preparation without putting it on Enter's critical path; there is no idle inference polling. Foreground `agent_settled` is not global child idleness: it preserves controller-owned qualification children both during startup and execution. Orphan RPCs are reaped only when owner jobs and controller work are idle; shutdown drains owned runners before the orphan backstop. Explicit inventory/plan and actual launch still qualify on demand and retain separate fresh admission checks. `delegate_plan` qualifies compatible routes without submitting the owner's task. Stable conformance expires after ten minutes or a route/credential/runtime change; short availability expires after sixty seconds, and every actual launch rechecks it before leasing. Checks consume configured subscription quota or metered-provider credits but never use the owner's brief as a probe. `verifyLive:false` is a cached/no-spend view, not a launch bypass. Qualification proves neither future quota nor task quality. See [readiness and recovery](docs/RESOURCE-AVAILABILITY.md). `delegate_feedback` remains **attributed feedback, not a quality verdict**.
+Use `work` to describe the child's result and the parent's independent work. Small tasks stay local. Workflows default to two concurrent children and planned children to three physical attempts. The parent decides what to delegate and must verify the result.
 
-`delegate_inventory(history=true)` and `/delegation-broker history` include an owner-session execution scorecard by provider/model, task class, tier, selector preference source and **requested versus effective reasoning effort**: completion/failure, controller-recorded verification, observed token/latency coverage, child handoffs, route hops and parent-usefulness counts. Child handoffs are not paid inference requests; route hops can include pre-dispatch denials. The separate `performance` section counts only controller-checked acceptance outcomes and alone can train model affinity. New quality observations also label the child's **effective** reasoning level; older records label it `unknown`. The current `routing-v3` learner still cohorts by **requested** effort, so this is descriptive evidence, not an automatic effort optimizer or a causal comparison. Missing verification, unknown actual subscription spending and limited samples remain visibly unknown; no score is proof that the original parent task or product succeeded. Agent-visible rows are bounded and other sessions' task IDs are not shown. Quality, availability, evidence count and consumption remain separate; an unobserved model is not presumed worse than a verified failure. See the [product contract](docs/INTEGRATION.md#delegation-product-contract-2026-09-05) for ownership, cancellation, storage, fairness and measurement limits.
+**Connected is not ready.** Before owner work, the controller qualifies a route with a synthetic read, tool call and durable report. Conformance expires after ten minutes or a route, credential or runtime change. Short availability expires after sixty seconds. The roster uses cached evidence; an empty list is not an outage. Inventory, planning and actual launches can consume provider quota. `verifyLive:false` only previews cached data. Launch still rechecks readiness and takes a lease. See [readiness and recovery](docs/RESOURCE-AVAILABILITY.md).
+
+**Optional guided mode:** start with `PI_BROKER_DISCOVERY=guided pi`. The parent gets a temporary reminder to compare local tools, independent review and parallel work. A reminder never launches a child. This mode disables background preparation on user input unless you set `PI_BROKER_BACKGROUND_READINESS=on`. Without guided mode, deferred preparation normally runs after input; set that variable to `off` to disable it. This does not disable launch checks. [Advanced planning options](docs/INTEGRATION.md#passive-work-discovery-experimental-off-by-default).
+
+`delegate_inventory(history=true)` and `/delegation-broker history` show the owner session's attempts, handoffs, latency, reasoning effort and usage coverage. Handoffs are not paid request counts. Parent feedback is not a verdict: only controller-verified outcomes train routing preference, with requested and effective effort kept distinct. Missing evidence is unknown. See the [product contract](docs/INTEGRATION.md#delegation-product-contract-2026-09-05).
+
+### Dynamic model and reasoning selection
+
+The authorized Pi registry supplies routes, not a leaderboard. Refresh detects removals and changes to capability or reasoning metadata even under the same ID. Model policy sets admission limits, not a quality ranking. All eligible models that cover the task compete together; extra vision or context support is not a penalty. The lease is then restricted to one compatible profile and effort. A failed preflight excludes that route and repeats selection.
+
+The controller fetches [Models.dev](https://models.dev/catalog.json) in the background, anonymously, with no task, credential or model list. `PI_BROKER_PUBLIC_CATALOG=off` or Pi offline mode disables this source. The private state cache refreshes after 6 hours and expires after 24; failure never refreshes its timestamp. `delegate_model_evidence` separates published data, exact native options and local checks. A fresh download does not make an old measurement new.
+
+Selection uses the first relevant benchmark with comparable results (e.g. SWE-Bench Pro for coding, BrowseComp for research). Versions, sources, datasets, harnesses and metrics must match. Unspecified effort is not an effort measurement. Missing comparisons keep the fallback order: prefer included capacity, use lower published input **and** output rates within a metered vendor, then break ties per task and model. Rates are not invoices. Verified local results can override this order.
+
+For `thinking:auto`, the local selector leaves lookup and summary at the default (`off` omits effort, not necessarily internal reasoning). Complex work can use explicitly mapped native levels up to high (cheap: low); xhigh/max require explicit frontier subscription work and comparable measurements. Explicit and inherited levels are never lowered. Preview and launch check the chosen effort, not just the model. Optional Jev advice only considers the off baseline. See [evidence limits](docs/JEV.md).
 
 ## What it provides
 
@@ -41,11 +49,11 @@ New delegations declare the child's result and the parent's independent work in 
 - Workflow mutations are bound to the originating parent session, and team joins accept only controller-verifier-bound node receipts. Integration requires authority receipts bound to the exact patch digest and target head; protected repairs require signed, expiry-bound owner approval. The extension exposes controller-only repair lifecycle tools, but repair execution stays fail-closed until an owner-injected verification/canary/reconciliation adapter exists.
 - A controller-owned behavioral monitor for typed action reconciliation and no-progress detection. The lease durably binds one effective capability; lease-scoped IPC retrieves it and centrally gates declaration, authorization and completed-tool observation. An effect-capable child receives only a restricted `propose_patch` tool, which applies a validated Git diff only to a disposable worktree; the controller re-applies and checks it in a separate scratch worktree before returning an unapplied patch. Attestation, worktree isolation and controller acceptance checks are mandatory.
 - Registry-defined inventory confidence, pessimistic cooldown policy and one half-open probe per group. The dynamic controller rechecks credential expiry and provider listings periodically, supports OAuth subscriptions in controller preflight, applies account additions/withdrawals while work is active, and represents an empty authorized fleet explicitly. Recent credential-free provider listings persist across restart with a bounded TTL; an owner-only routing audit journal records route/failover/legacy transitions and observed token efficiency without prompts, credentials or price data.
-- Capability-aware model selection over a provider set that changes while work runs. A catalog maps to one resource per `(provider, model)`, one capacity group per account and one profile per capability tier shared across providers. Before ranking, production extension routing applies hard provenance gates: automatic routes must be current and belong to a native first-party/mixed-subscription billing pool; Cursor's own Grok/Composer pool is distinct from its third-party catalog; OpenRouter/Ollama/opencode aggregators are default-deny and require an exact user tier allowlist. Previous/deprecated/unknown generations never enter autonomous routing, and an unavailable explicit pool denies rather than silently broadening to the catalog. Receipt-backed learning can reorder only the already eligible set.
+- Capability-aware model selection over a provider set that changes while work runs. A catalog maps to one resource per `(provider, model)`, one capacity group per account and one profile per capability tier shared across providers. Before ranking, production extension routing applies hard provenance gates: automatic routes must be current and authorized by subscription or vendor-native metered policy (automatic metered use: cheap/standard only); Cursor's own Grok/Composer pool is distinct from its third-party catalog; OpenRouter/Ollama/opencode aggregators are default-deny and require an exact user tier allowlist. Previous/deprecated/unknown generations never enter autonomous routing, and an unavailable explicit pool denies rather than silently broadening to the catalog. Receipt-backed learning can reorder only the already eligible set.
 - Parent-free durable workflow jobs. `delegate_workflow` submits atomically and returns a workflow id by default; `delegate_status`, `delegate_list`, `delegate_collect` and `delegate_cancel` operate on the durable lifecycle. Read-only workflows recover after controller restart, cancellation is idempotent, dependency reports are passed only through explicit `inputs`, and submission acknowledgement, no-progress watchdog, absolute attempt ceiling and whole-workflow deadline are separate controls.
-- Automatic parent wake after a top-level background task/workflow settles. The controller emits a typed hidden custom `followUp` with `triggerTurn: true` (never `sendUserMessage`) only when the full active parent interval and pending owner queue are safe, so a busy parent is never prompted recursively; an idle parent resumes, collects the durable report and continues the owner task. `agent_settled` remains the fast path. A single unreferenced 250ms local readiness retry, armed only while definitely unclaimed reports are pending, also covers standalone parent compaction (success, failure or abort) without requiring another owner message. It checks host readiness only—no provider calls, inference, lease changes or child restarts. Pi currently converts custom messages to provider-visible user role; the always-on `delegate_collect` system guideline therefore frames the marker as controller state, and the wake contains only bounded task IDs/statuses—never child text or owner-like instructions. Terminal `completed` means execution settled, not controller quality acceptance: the parent must collect the report and inspect explicit `verificationStatus` and evidence. Failed/incomplete review work is never redeemed by lifecycle completion, and an accepted child check still does not establish the larger owner task succeeded. Wake dispatch uses persistent create-once pre-send claim, sent and read markers, coalesces bursts and deduplicates per live session. Claim pathnames are never automatically released, stale-reaped or pruned: any host/crash ambiguity falls back to the next genuine owner turn rather than spending twice, collected state cannot be resurrected by stale JSON, definitely unclaimed pending wakes remain restart-recoverable, and legacy inboxes do not replay.
+- Background jobs can wake an idle parent after the owner queue and compaction settle. A typed notice carries only bounded IDs and statuses, not instructions or child prose. A pre-send claim prevents replay after an ambiguous dispatch. Collect the durable report with `delegate_collect` and check `verificationStatus` and evidence; `completed` alone is not verification.
 - A controller-driven terminal fleet view. A compact below-editor widget and footer status show active task/node state, actual safe account/provider/model, effective thinking, retry attempt, elapsed time, last progress age and token/cache usage. `/delegation-broker fleet [active|all|id]` drills into durable job/report versus volatile attempt state. Recovery is labeled `lost/reconciling`; silence is never inferred healthy. The view is bounded and never includes credentials, prompts or child report prose.
-- Independent child contract axes. `tier` sets the quality floor, `thinking` sets reasoning effort (`auto`, `inherit` from the live parent session, or an explicit `off…max` level that is never silently lowered), and `route` chooses identity: `auto` lets the selector decide, `inherit_model` asks for the parent's exact current model when a genuine peer is needed, and `peer` fails closed while no calibrated quality-equivalence exists rather than guessing. An optional schema-versioned `role` (name, mission, deliverables, boundaries) is quoted inside delimiters and placed before lease rules, so the lease remains the last authoritative voice: it shapes how a child works and never grants a tool, permission or effect capability. Recovered node contracts are re-validated and fail closed on invalid axes. Reviewed `skills` are explicit absolute paths with content digests: ambient discovery stays off, `--skill` is the only injection, and a skill never grants tools. `inherit_model` narrows the candidate set through the selector's `requireModelIdentity` filter, applied beside the currency, provenance, quality-floor and health gates rather than instead of them, so naming a model can only ever reduce what is eligible; an inadmissible identity denies. Requested and effective effort are both persisted, and the fleet shows `requested→effective` whenever a provider changed it.
+- `tier` sets the quality floor, `thinking` selects effort and `route` selects identity. Explicit effort is never silently reduced. `inherit_model` requires the exact parent model; `peer` requires calibrated equivalence. A role or a reviewed, hash-pinned skill cannot grant tools or relax lease rules.
 - Slice 3 recovery: controller/tool defects are captured as bounded immutable records with provenance; a child may publish partial structured work through lease-scoped `broker_checkpoint`, but only controller-accepted, conflict-free checkpoints are offered to a replacement attempt. Checkpoints are partial data, never completion or authority. Durable parent-session bindings retain active roots and the Pi compaction cursor. Each model request reconstructs a bounded owner-scoped assignment/current-inbox snapshot, including continuations inside the same run after compaction. The snapshot is transient, prefixed before genuine owner messages, and contains no child report prose; it neither grows stored history nor revives an already-woken historical inbox.
 - Persistent content-addressed, redacted controller evidence with command/file/test/URL semantic recapture comparators and explicit retention/pruning; self-reported evidence cannot satisfy acceptance. `ControllerAcceptanceVerifier` runs a fixed controller-owned command/test plan serially; `ControllerVerificationAuthority` retains a receipt bound to exact task/lease/fence, and `ControllerQueuedTaskVerifier` alone connects close→verify→terminal finalization. For read-only exact-answer checks it receives bounded final child text only as untrusted comparison data; missing/wrong text is rejected, and the controller evidence records a digest rather than the answer. A controller-proven bad historical **receipt-backed read-only** quality observation can be retained with an append-only `quality_invalidation` event and excluded from affinity/quality summaries; neither parent feedback nor a compensating made-up success repairs it. A verified child answer is not itself proof that the parent's larger task succeeded.
 - SHA-256-hashed lease capabilities for owner-only Unix-socket IPC.
@@ -57,6 +65,16 @@ New delegations declare the child's result and the parent's independent work in 
 - A controller-only resolver that checks the exact approved model before creating a child policy.
 - Pre-handoff and post-session cleanup hooks for a compatible patched child launcher.
 - Deterministic test fixtures for success, 429, expiry, cancellation and stale capability scenarios.
+
+## Standalone web demo
+
+`npm run dev` starts an optional simulator at `http://127.0.0.1:3000` (Node 26+).
+It uses temporary SQLite data and sample provider entries, **not** the installed Pi
+broker state, credentials, real agents, or verified provider availability. Closing
+the server discards its demo state. `PORT` overrides the port; `HOST=0.0.0.0` is an
+explicit opt-in for a trusted sandbox preview, not a production deployment.
+The web demo is source-only and is not included in the published Pi extension.
+`npm run build` and `npm run lint` are syntax checks, not a frontend bundle build.
 
 ## Jev decision and routing engine (separate opt-in)
 
@@ -82,20 +100,57 @@ A reproducible [issue](https://github.com/Sarrius/pi-delegation-broker/issues), 
 ## Requirements
 
 - Node.js **26 or later**. The package uses the built-in `node:sqlite` API.
+- Pi / `@earendil-works/pi-ai` **1.5.0 or later**. Stock Pi 1.4.0 can report idle during manual compaction and start a custom-message wake too early. The minimum host is 1.5.0; development and CI use 1.12.0.
 - macOS/Linux Unix-domain sockets for the supervisor IPC path.
 - For Pi child integration: a separately reviewed/accepted launcher seam. Do not patch global Pi files automatically.
 
 ## Install
 
-The first public prerelease should use the `next` npm tag:
+Use the `next` channel. Choose the Pi extension or the standalone library, not both:
 
 ```sh
+pi install npm:@sars267/pi-delegation-broker@next
+# For library development instead:
 npm install @sars267/pi-delegation-broker@next
 ```
 
+Restart Pi and check `/delegation-broker status`. Complete outstanding work before switching versions.
+
 The published prerelease is a research artifact only; installing it does not authorize connection to any real provider/account.
 
+## Resuming delegated work
+
+`delegate_resume({ id, message, wait? })` continues an owned blocked, handback, or
+completed **background task** in a fresh child session/lease, retaining the previous
+transcript. Prior reports and read/wake receipts remain in `reports/history/`.
+The original acceptance checks, deadline and total physical-attempt limit still
+apply. Invalid or foreign-owner requests do not rotate reports. Resumption fails
+closed for expired/exhausted tasks and tasks with cumulative token caps or uncertain
+accounting; submit a new explicitly budgeted task rather than silently refilling a
+cap. Synchronous-only standalone results are not resumable durable tasks.
+
+For a workflow node, collect its report and use
+`delegate_resume({ id: report.taskId, message, expectedGeneration: report.resumeCount, wait? })`.
+Only genuine blocked/handback children in a settled failed, sealed workflow qualify.
+Completed siblings are retained; only never-run descendants blocked by the recovered
+node are reopened. Original deadlines and cumulative root/node attempts remain in
+force. Legacy nodes without known attempt counts, capped/uncertain budgets and active
+schedulers are refused. Reports rotate under generation locks; old wake acknowledgments
+cannot consume a newer report. Verification receipts retain their controller origin
+across process restart. Interrupted read-only work with no durable terminal artifact
+may retry within its recorded allowance; this is not an exactly-once inference guarantee.
+Already-running Pi processes keep their imported extension version; fresh-process tests
+do not establish that an existing owner session has adopted a source update.
+
 ## Pi extension controls
+
+**Provider restriction for all tiers.** A tier is a quality floor, not a provider pin. To allow only DeepSeek, place the JSON array `["deepseek"]` in the owner-controlled file `~/.pi/agent/delegation-broker/allowed-providers.json` (or under the configured `PI_DELEGATION_BROKER_STATE_DIR`). Use exact provider IDs, not wildcards or model names. The missing file preserves the normal policy; an invalid or empty list fails closed. Replace the file atomically when changing it. The broker rereads it for new selections, retries, inventory and readiness. It does not cancel an existing lease. Older running controllers need a full restart to load this feature.
+
+This file only narrows eligibility, including `inherit_model` and tier overrides. It cannot authorize a new route, reduce the quality floor or lower an explicit reasoning level. `delegate_inventory` reports catalog `supportedEfforts` separately from readiness. A read-only job's `deadlineMs` never extends the default 15-minute per-attempt ceiling. Hitting that ceiling stops the job without penalizing the provider; split longer reviews into bounded tasks.
+
+**Read-only child tools.** Attested Pi launches explicitly select `read`, `grep`, `ls` and `find` (or a narrower requested set) plus the broker control tools. A mismatch in the child's startup tool report stops handoff. There is no child `test` tool or shell. With the controller proxy, Pi runs offline: install `rg` and `fd` (or `fdfind`) on the child PATH for searches. Missing binaries return tool errors rather than triggering downloads.
+
+**Cached checks.** `verifyLive:false` may refresh catalog metadata but does not request inference, including metered alias resolution. Live qualification and launches still check the served model on the normal bounded cadence. Independently scheduled background readiness can still use provider quota.
 
 The parent extension exposes controller-owned policy controls; they edit only `~/.pi/agent/delegation-broker/preferences.json` through schema validation, never a child prompt:
 

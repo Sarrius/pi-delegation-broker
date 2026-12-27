@@ -124,7 +124,7 @@ test("declared dependency inputs carry only completed predecessor result referen
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("controller cancellation pauses in-flight nodes and settles the workflow cancelled", async () => {
+test("controller cancellation preserves a joined completion but settles the workflow cancelled", async () => {
   const root = mkdtempSync(join(tmpdir(), "orchestrator-cancel-"));
   const controller = new AbortController();
   try {
@@ -138,7 +138,7 @@ test("controller cancellation pauses in-flight nodes and settles the workflow ca
     controller.abort("cancel");
     const state = await pending;
     assert.equal(state.status, "cancelled");
-    assert.equal(state.nodes[0].state, "pending");
+    assert.equal(state.nodes[0].state, "completed");
     assert.equal(Number.isSafeInteger(state.completedAt), true);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

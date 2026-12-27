@@ -52,7 +52,7 @@ export function createParentWakeMessage(reports) {
       display: false,
       details: Object.freeze({
         schemaVersion: 1,
-        reports: Object.freeze(list.map((report) => Object.freeze({ taskId: report.taskId, status: report.status }))),
+        reports: Object.freeze(list.map((report) => Object.freeze({ taskId: report.taskId, status: report.status, ...(report.resumeCount ? { resumeCount: report.resumeCount } : {}) }))),
       }),
     }),
     options: Object.freeze({ deliverAs: "followUp", triggerTurn: true }),
@@ -154,7 +154,7 @@ export class ParentWakeCoordinator {
       for (const candidate of candidates) {
         if (this.#closed) break;
         try {
-          const claim = this.#claimWake(candidate.taskId);
+          const claim = this.#claimWake(candidate.taskId, candidate.resumeCount ?? 0);
           // Production filesystem claims are synchronous: no microtask gap
           // between the host-idle guard and its synchronous enqueue boundary.
           const claimed = claim && typeof claim.then === "function" ? await claim : claim;
@@ -203,6 +203,16 @@ export class ParentWakeCoordinator {
     return !this.#closed && (this.#pending.has(taskId) || this.#dispatched.has(taskId));
   }
 
+  // Read-only admission hint for a competing generic continuation, not a claim.
+  hasPendingWake() {
+    return !this.#closed && this.#pending.size > 0;
+  }
+
+  retirePending(taskId, generation) {
+    const report = this.#pending.get(taskId);
+    if (report && (report.resumeCount ?? 0) === generation) this.#pending.delete(taskId);
+  }
+
   resetTask(taskId) {
     this.#pending.delete(taskId);
     this.#dispatched.delete(taskId);
@@ -224,11 +234,15 @@ export class ParentWakeCoordinator {
     if (this.#closed) return false;
     const ids = Array.isArray(taskIds) ? taskIds : [taskIds];
     let acknowledged = false;
-    for (const taskId of ids) {
+    for (const entry of ids) {
+      const taskId = typeof entry === 'string' ? entry : entry?.taskId;
+      const generation = typeof entry === 'string' ? 0 : (entry?.resumeCount ?? 0);
       if (typeof taskId !== "string" || !this.#dispatched.has(taskId) || this.#acknowledged.has(taskId)) continue;
       const report = this.#dispatchedReports.get(taskId);
+      if ((report?.resumeCount ?? 0) !== generation) continue;
       try {
-        await Promise.resolve(this.#markWoken(taskId));
+        await Promise.resolve(this.#markWoken(taskId, generation));
+        if (this.#dispatchedReports.get(taskId) !== report) continue;
         this.#acknowledged.add(taskId);
         acknowledged = true;
       } catch (error) {

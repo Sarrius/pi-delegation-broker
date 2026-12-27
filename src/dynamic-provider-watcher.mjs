@@ -71,6 +71,7 @@ function readPiCatalog(agentDir) {
         id: m.id, name: m.name ?? m.id,
         contextWindow: m.contextWindow ?? 200_000, maxTokens: m.maxTokens ?? 8_000,
         reasoning: m.reasoning !== false,
+        thinkingLevelMap: m.thinkingLevelMap,
         input: Array.isArray(m.input) ? m.input : ["text"],
       })),
     });
@@ -96,6 +97,7 @@ function readPiCatalog(agentDir) {
           id: m.id, name: m.name ?? m.id,
           contextWindow: m.contextWindow ?? 200_000, maxTokens: m.maxTokens ?? 8_000,
           reasoning: m.reasoning !== false,
+          thinkingLevelMap: m.thinkingLevelMap,
           input: Array.isArray(m.input) ? m.input : ["text"],
         })),
       });
@@ -118,6 +120,7 @@ function readPiCatalog(agentDir) {
               contextWindow: Number.isSafeInteger(m.contextWindow) ? m.contextWindow : 200_000,
               maxTokens: Number.isSafeInteger(m.maxTokens) ? m.maxTokens : 8_000,
               reasoning: m.reasoning !== false,
+              thinkingLevelMap: m.thinkingLevelMap,
               input: Array.isArray(m.input) ? m.input : ["text"],
             }))
           : [{
@@ -161,7 +164,11 @@ export function modelRegistryToProviderCatalog(models, { authorizedProviders } =
             name: model.name ?? model.id,
             contextWindow: model.contextWindow ?? 200_000,
             maxTokens: model.maxTokens ?? 8_000,
-            reasoning: model.reasoning !== false,
+            api: model.api,
+            reasoning: model.reasoning,
+            thinkingLevelMap: model.thinkingLevelMap,
+            compat: { supportsReasoningEffort: model.compat?.supportsReasoningEffort,
+              thinkingFormat: model.compat?.thinkingFormat },
             input: Array.isArray(model.input) ? model.input : ["text"],
           })),
       };
@@ -225,11 +232,11 @@ export class DynamicProviderWatcher {
   async refresh() {
     const catalog = this.#readCatalog();
     if (!Array.isArray(catalog)) throw new Error("provider catalog reader must return an array");
-    // Fingerprint the models too, not just the provider names: a provider that gains or
-    // loses a model is a different routing surface, and name-only fingerprinting reported
-    // "unchanged" and never reloaded.
+    // The same id can gain vision, lose a reasoning level or change context size.
     const fingerprint = JSON.stringify(
-      catalog.map((entry) => [entry.provider, entry.models.map((model) => model.id).sort()])
+      catalog.map(({provider,api,models}) => [provider,api,models.map(m =>
+        JSON.stringify([m.id,m.api,m.reasoning,m.thinkingLevelMap,m.compat?.supportsReasoningEffort,
+          m.compat?.thinkingFormat,m.contextWindow,m.maxTokens,m.input])).sort()])
         .sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0)),
     );
     if (fingerprint === this.#lastCatalogFingerprint) return { status: "unchanged" };

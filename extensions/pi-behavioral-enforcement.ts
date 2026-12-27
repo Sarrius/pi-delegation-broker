@@ -147,6 +147,9 @@ export default function (pi: ExtensionAPI) {
       return {
         content: [{ type: "text", text }],
         details: { brokerChildReport },
+        // Successful control-plane handback is not provider cancellation. Aborting here
+        // turns the final assistant message into an error and loses the blocked outcome.
+        ...(state === "blocked" || state === "handback" ? { terminate: true } : {}),
       };
     },
   });
@@ -309,13 +312,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_result", async (event, ctx) => {
-    if (event.toolName === REPORT_TOOL) {
-      const childReport = (event.details as any)?.brokerChildReport;
-      if (childReport && (childReport.state === "blocked" || childReport.state === "handback")) {
-        ctx.abort();
-      }
-      return undefined;
-    }
+    if (event.toolName === REPORT_TOOL) return undefined;
     if (event.toolName === DECLARATION_TOOL || event.toolName === CHECKPOINT_TOOL || !runtime) return undefined;
     const action = runtime.executing.get(event.toolCallId);
     if (!action) return undefined;

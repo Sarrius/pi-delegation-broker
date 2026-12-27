@@ -1,6 +1,6 @@
 /** User-owned model tier policy. Controller-side and reloadable on every selection. */
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, lstatSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 const TIERS = new Set(["apex", "frontier", "standard", "cheap"]);
 export const MODEL_PREFERENCE_TIERS = Object.freeze([...TIERS]);
@@ -83,6 +83,22 @@ export function loadModelPreferences(path) {
     return normalizeModelPreferences(clone(DEFAULT_MODEL_PREFERENCES));
   }
   return normalizeModelPreferences(parsed);
+}
+
+/** A controller-wide ceiling, independent of editable tier pools. Never merge this
+ * into a tier write: an old preferences editor must not be able to drop the boundary. */
+export function loadRoutingPreferences(path) {
+  const preferences = loadModelPreferences(path);
+  const file = join(dirname(path), "allowed-providers.json");
+  const info = lstatSync(file, { throwIfNoEntry: false });
+  if (!info) return preferences;
+  const invalid = () => new Error("invalid allowed-providers.json - expected a nonempty array of exact provider IDs");
+  if (!info.isFile() || info.size > 16_384) throw invalid();
+  let providers;
+  try { providers = JSON.parse(readFileSync(file, "utf8")); } catch { throw invalid(); }
+  if (!Array.isArray(providers) || !providers.length || providers.length > 256
+    || providers.some(id => typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id))) throw invalid();
+  return Object.freeze({ ...preferences, allowedProviders: Object.freeze([...new Set(providers)]) });
 }
 
 export function writeModelPreferences(path, preferences) {

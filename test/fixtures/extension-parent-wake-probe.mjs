@@ -14,16 +14,25 @@ const tools = new Map();
 const hooks = new Map();
 let wakeResolve;
 let wakeResolved = false;
+let sends = 0;
+const branch = [];
+function goal(status) {
+  branch.push({ type: 'custom', customType: 'goal-state', data: { goal: { id: 'active-goal', status } } });
+}
 let hostBusy = false;
+let recoveryPending = false;
 const wakePromise = new Promise((resolve) => { wakeResolve = resolve; });
 const pi = {
-  events: { on() {}, emit() {} },
+  events: { on() {}, emit(name, check) {
+    if (name === 'pi:automatic-turn-check:v1' && recoveryPending && check.sessionId === 'wake-parent') check.defer();
+  } },
   on(name, handler) { hooks.set(name, handler); },
   registerCommand() {},
   registerTool(definition) { tools.set(definition.name, definition); },
   sendUserMessage() { throw new Error("controller wake must never impersonate the user"); },
   sendMessage(message, options) {
     assert.equal(hostBusy, false, "lifecycle wake must wait until the active parent turn settles");
+    sends++;
     wakeResolved = true;
     wakeResolve({ message, options });
   },
@@ -35,6 +44,7 @@ assert.match(
 );
 const ctx = {
   cwd: process.cwd(),
+  sessionManager: { getBranch: () => branch, getSessionId: () => 'wake-parent' },
   modelRegistry: { getAll() { return []; } },
   isIdle() { return !hostBusy; },
   hasPendingMessages() { return false; },
@@ -61,9 +71,13 @@ hostBusy = true;
 await hooks.get("agent_start")?.({}, ctx);
 await new Promise((resolve) => setTimeout(resolve, 50));
 assert.equal(wakeResolved, false, "an old settlement must not unlock a newer parent turn");
+recoveryPending = true;
 await hooks.get("agent_end")?.({}, ctx);
 hostBusy = false;
 await hooks.get("agent_settled")?.({}, ctx);
+await new Promise(resolve => setTimeout(resolve, 350));
+assert.equal(wakeResolved, false, 'an idle host may still be recovering its original turn');
+recoveryPending = false;
 const wake = await Promise.race([
   wakePromise,
   new Promise((_, reject) => setTimeout(() => reject(new Error("automatic parent wake timed out")), 4_000)),
@@ -88,5 +102,36 @@ const feedback = await tools.get('delegate_feedback').execute('feedback', {taskI
 assert.notEqual(feedback.isError, true, JSON.stringify(feedback));
 const foreignFeedback = await tools.get('delegate_feedback').execute('foreign', {taskId:'nonexistent',utility:'unused'}, undefined, undefined, ctx);
 assert.equal(foreignFeedback.isError, true);
+// A paused Goal is not just an idle parent. A report settling during the pause
+// must remain unclaimed and available for the next genuine owner turn.
+async function settleDuringTurn(key, pause) {
+  hostBusy = true;
+  await hooks.get('agent_start')?.({}, ctx);
+  const submitted = await tools.get('delegate').execute(key, {
+    task: 'Read one file and report its name.', idempotencyKey: key, deadlineMs: 2000,
+  }, new AbortController().signal, undefined, ctx);
+  assert.equal(submitted.details.background, true);
+  const file = join(agent, 'delegation-broker', 'reports', `${submitted.details.taskId}.json`);
+  const { existsSync, readFileSync } = await import('node:fs');
+  const deadline = Date.now() + 3500;
+  while (!existsSync(file) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(JSON.parse(readFileSync(file)).wakeClaimedAt, null);
+  if (pause) goal('paused');
+  await hooks.get('agent_end')?.({}, ctx);
+  hostBusy = false;
+  await hooks.get('agent_settled')?.({}, ctx);
+  await new Promise(resolve => setTimeout(resolve, 375));
+  return JSON.parse(readFileSync(file));
+}
+goal('active');
+const held = await settleDuringTurn('paused-goal-job', true);
+assert.equal(sends, 1, 'a completed background report must not restart a paused Goal');
+assert.equal(held.wakeClaimedAt, null);
+assert.equal(held.readAt, null);
+const notice = await hooks.get('before_agent_start')({ prompt: 'new work', systemPrompt: 'base' }, ctx);
+assert.ok(notice.systemPrompt.includes(held.taskId));
+const fresh = await settleDuringTurn('ordinary-job', false);
+assert.equal(sends, 2, 'historical pause cannot suppress new work');
+assert.ok(Number.isSafeInteger(fresh.wakeClaimedAt));
 await hooks.get("session_shutdown")?.();
 console.log(JSON.stringify({ taskId: result.details.taskId, customType: wake.message.customType, triggerTurn: wake.options.triggerTurn }));

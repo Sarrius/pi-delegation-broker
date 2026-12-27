@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { spawnBrokeredChild } from "./child-launcher.mjs";
 import { Semaphore } from "./semaphore.mjs";
-import { effectiveThinkingLevel } from "./model-thinking-policy.mjs";
+import { effectiveThinkingLevel, validAutoSelection } from "./model-thinking-policy.mjs";
 import { THINKING_LEVELS } from "./child-contract.mjs";
 import { createWorktree, collectWorktree, cleanupWorktree, WorktreeCollectionError } from "./worktree.mjs";
 import { applyProposedPatch } from "./proposed-patch.mjs";
@@ -97,8 +97,10 @@ const FAILURE_SIGNATURES = Object.freeze([
   // Provider catalogs are observations, not authority. A model can disappear between discovery
   // and launch; its 404 is a stale route and must fail over, not kill otherwise valid work.
   Object.freeze({ kind: "unavailable", pattern: /\bmodel\b[^\n]{0,200}\bnot found\b|\b404\b[^\n]{0,300}\bnot_found_error\b/i }),
-  // A child that never answers is a dead route, not a dead task: fail over instead of hanging.
-  Object.freeze({ kind: "unavailable", pattern: /\bcontroller (prompt|no-progress|attempt) deadline\b/i }),
+  // The absolute controller ceiling also fires on healthy, progressing attempts. Do not
+  // cool the provider or hide the original deadline behind a failed alternate selection.
+  Object.freeze({ kind: "controller_failure", pattern: /^controller attempt deadline exceeded after [0-9]+ms$/ }),
+  Object.freeze({ kind: "unavailable", pattern: /\bcontroller (prompt|no-progress) deadline\b/i }),
   // Reasoning-mode refusals are route-specific policy, not a dead task: another route accepts it.
   Object.freeze({ kind: "unavailable", pattern: /reasoning is mandatory|cannot be disabled|always engages in thinking/i }),
   // Exhausted credit/balance is this account's problem, not the task's: cool it and move on.
@@ -702,8 +704,8 @@ export class BrokeredChildRunner {
    */
   async #closeAttempt(handle, result) {
     // Closing the resolver admission both frees capacity and decides the tracked task's next
-    // state: a completed child moves toward controller verification, any other outcome requeues
-    // the task so a later route can claim the same logical work.
+    // state: a completed child moves toward controller verification; other handed attempts
+    // retire without acceptance. Only this runner may launch the next bounded route attempt.
     return handle.policy.onChildSessionClosed?.({
       status: result.status,
       // Preserve only the exact bounded completed answer for controller-owned result checks.
@@ -783,10 +785,12 @@ export class BrokeredChildRunner {
         throw new Error("brokered child launch cancelled before handoff");
       };
       await abandonCancelledLease();
-      if (decision.selectedThinking !== undefined
-        && (decision.selectedThinking !== "low" || thinkingLevel !== "off"
-          || capabilityRequest?.routingThinkingMode !== "auto" || capabilityRequest?.routingRouteMode !== "auto"
-          || decision.selection?.jevActive?.applied !== true)) {
+      const selected = decision.selectedThinking;
+      const validOverride = decision.selection?.jevActive?.applied === true
+        ? selected === "low" && capabilityRequest?.routingRouteMode === "auto"
+        : selected === decision.selection?.autoThinking && validAutoSelection(decision.selection,capabilityRequest);
+      if (selected !== undefined && (!validOverride || thinkingLevel !== "off"
+        || capabilityRequest?.routingThinkingMode !== "auto" || capabilityRequest.routingRequestedThinking !== "off")) {
         await Promise.resolve(policy.onBeforeChildAbandoned?.("invalid_active_thinking_override")).catch(() => undefined);
         throw new Error("Broker rejected an active thinking override outside the caller auto contract");
       }
@@ -824,7 +828,7 @@ export class BrokeredChildRunner {
       let childSpec = {
         model: `${launchModel.provider}/${launchModel.modelId}`,
         // The leased model, not the caller, decides whether "off" is even a legal mode.
-        thinkingLevel: effectiveThinkingLevel(launchModel, decision.selectedThinking ?? thinkingLevel ?? "off"),
+        thinkingLevel: effectiveThinkingLevel(decision.resolvedModel ?? launchModel, selected ?? thinkingLevel ?? "off"),
         cwd,
         prompt,
         ...(tools ? { tools } : {}),
@@ -842,8 +846,12 @@ export class BrokeredChildRunner {
         if (typeof seedPatch === "string" && seedPatch.trim().length > 0) {
           try {
             applyProposedPatch({ cwd: tree.cwd, patch: seedPatch });
-          } catch {
-            // Best-effort carryover: if the prior partial patch cannot apply cleanly, keep the fresh worktree.
+          } catch (error) {
+            // Never claim the previous work is installed while handing the next child
+            // a clean tree. Retain the prior result and fail before dispatch instead.
+            await cleanupWorktree(sourceCwd, tree.path);
+            await policy.onBeforeChildAbandoned?.("carryover_patch_failed");
+            throw new Error(`controller carryover patch failed: ${error.message}`);
           }
         }
         worktree = { sourceCwd, tree };

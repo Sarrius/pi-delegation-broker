@@ -108,6 +108,20 @@ test("effect-capable capability without monitor warns and policy denies", () => 
   assert.ok(promptRules.includes("WARNING: effect-capable operation without a wired blocking monitor"));
 });
 
+test("an empty observe loadout is deny-all, never a fallback to default tools", () => {
+  const cap = createEffectiveChildCapability(capabilityInput({ allowedTools: [] }));
+  const { authorizationPolicy, promptRules } = compileEffectiveChildCapability(cap);
+  assert.equal(authorizationPolicy.allowedTools.size, 0);
+  assert.match(promptRules, /^allowed_tools: none$/m);
+  assert.equal(isImplicitlyDeclaredObserveTool("read", cap.allowedTools), false);
+  assert.equal(isImplicitlyDeclaredObserveTool("ls", new Set(["read"])), false);
+  const monitor = new BehavioralRunMonitor({ doneWhen: cap.doneWhen, authorizationPolicy });
+  const action = { stepId: "s1", toolName: "read", args: { path: "file" } };
+  monitor.declareAction(action);
+  assert.equal(monitor.authorizeAction(action).status, "tool_not_allowed");
+  assert.throws(() => createEffectiveChildCapability(capabilityInput({ operationClass: "propose_patch", allowedTools: [] })), /allowedTools/);
+});
+
 test("behavioral monitor with authorization policy allows declared allowed tools", () => {
   const cap = createEffectiveChildCapability(capabilityInput());
   const { authorizationPolicy } = compileEffectiveChildCapability(cap);

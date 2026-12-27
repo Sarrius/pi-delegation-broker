@@ -83,9 +83,11 @@ A saved `session_compact` entry is not necessarily an idle boundary: standalone 
 
 `delegate_inventory({provider?, history?, verifyLive?, maxChecks?})` returns qualified ready children in `rows`, with excluded/busy/failed/unchecked routes in separate `diagnostics`. The automatic parent roster is a synchronous cached-only projection and never waits for startup, catalog refresh or provider inference on ordinary Enter. It offers only unexpired verified choices; an empty cache is not proof of unavailability. A visible user `message_start` schedules deferred, single-flight background catalog/qualification preparation, rate-limited to one pass per 30 seconds with a 180-second deadline and shutdown cancellation. It does not block input and does not poll inference while idle. Explicit inventory/plan and the real launch still perform their own required on-demand/fresh checks. An isolated synthetic read/tool/result/report canary is mandatory before first owner work; a short text ping alone never creates readiness. Stable route/API/auth/effort conformance lasts ten minutes; availability evidence lasts sixty seconds and is rechecked for every real admission. Checks spend configured provider quota/credits but do not send the owner brief. `verifyLive:false` is a no-spend cached view, never a launch bypass. The selector's ordered allowed-resource list reaches atomic lease admission; fallback is confined to that vetted, qualified list. Reserved controller concurrency is reported. Subscription quota headroom for the ordinary parent is not measurable and is never advertised as guaranteed protection from provider limits. See [resource availability](RESOURCE-AVAILABILITY.md) for cancellation, isolated diagnostic state and shared-controller catalog semantics.
 
+`delegate_plan` shows selection **before qualification**: `eligibleCount` counts policy-compatible routes, not ready children. `rankingBasis` is a benchmark, local ordering, policy, published rates or fallback. `comparison` distinguishes a measured model/effort pair from model-only data, ties, unmatched models, no fresh catalog or no comparable benchmark. Match the protocol ID to `delegate_model_evidence` for the source and conditions. A different actual lease is reported separately from the ranked preference.
+
 `routing-history.sqlite` is a shared controller-only WAL ledger. It survives process replacement, serializes concurrent writes and rejects conflicting event-id reuse. Events contain route identifiers, outcome labels and consumption, not prompts, credentials or raw provider errors. Old per-controller affinity snapshots are imported idempotently as non-comparable legacy aggregates; they cannot train new cohorts because they lack task/effort provenance. Old snapshots remain on disk.
 
-Verified learning cohorts use canonical provider/model identity (account aliases pool model evidence), required capabilities, explicit task class, requested effort and routing contract version `routing-v3`. Route history also retains effective effort; requested and effective effort are not equated. Update the cohort version when changing the interpretation of acceptance/effort, rather than silently combining incompatible evidence. Ranking uses recent observations (30 days, bounded recent-event query), a Beta(1,1) accepted-rate estimate and neutral 0.5 for fewer than three observations. Quality is primary in 0.05 bands; consumption breaks ties. Sample count no longer multiplies quality. Missing token observations remain unknown. The performance view includes sample counts and Wilson 95% intervals; neither small samples nor different task classes establish a universal model leaderboard.
+Verified learning cohorts use canonical provider/model identity (account aliases pool model evidence), required capabilities, explicit task class, requested effort and contract version `routing-v4`. Ranking also requires the actual effort to match. Earlier versions remain visible in history but do not silently train this cohort. Update the cohort version when changing the interpretation of acceptance/effort, rather than silently combining incompatible evidence. Ranking uses recent observations (30 days, bounded recent-event query), a Beta(1,1) accepted-rate estimate and neutral 0.5 for fewer than three observations. Quality is primary in 0.05 bands; consumption breaks ties. Sample count no longer multiplies quality. Missing token observations remain unknown. The performance view includes sample counts and Wilson 95% intervals; neither small samples nor different task classes establish a universal model leaderboard.
 
 Only authenticated controller task checks and controller scratch-tree patch checks feed quality. Transport/quota errors go to route history, not model-quality rejection counts. Independent acceptance checks are required before low-risk `lookup`/`summary` work can explore an eligible under-observed model: at most one in ten qualifying selection decisions, serialized across controllers. Repeated selection for the same task and inventory previews do not buy extra exploration. Ineligible/cooling models are never restored by learning. Other task classes do not autonomously explore merely to balance traffic; absence of evidence remains unknown.
 
@@ -94,8 +96,64 @@ Only authenticated controller task checks and controller scratch-tree patch chec
 Money is explicitly unavailable unless a future authoritative cost adapter supplies it. Tokens, retries and observed time are separate measurements, not fabricated subscription prices. A completed child execution is not automatically verified, and verified work is not automatically useful. Long-term savings require repeated field observations of accepted owner results, including parent integration effort; deterministic lifecycle tests do not establish that economic claim.
 
 
+### Planning shadow (off by default)
+
+PI_BROKER_SHADOW=1 observes interactive/RPC input, not authorship. No prompt
+edits. On pi:work-boundary:v1 ({key,sequence,queued}), send pi:work-plan:v1
+({key,at,index,facts}): plan/0, then branch/1, ... for independent work
+(32 max). Or emit a public text block: [pi-plan:v1] then a space and the
+same JSON without key (4096 chars max). Corrections invalidate keys and stale
+blocks. No user text in facts:
+
+    {"work":"counterexample","verification":"replay","scope":"readOnly","context":"shareable","intent":"stable","prior":"none","independent":true,"parentWork":true,"disjoint":true,"branches":1,"resources":"ready","cost":{"solo":1000,"tool":null,"split":40,"brief":90,"coordination":40,"verify":60,"integrate":100,"wait":50,"rework":250}}
+
+Or facts/citations. Bound all branches together: lower solo, equivalent tool
+(null if none), upper overhead including risk, one unit. Unknown → solo.
+PI_ADAPTIVE_POOLS=1 caps estimated capacity. Status and pi:work-advice:v1
+only: no launch, retry, credentials or verification credit. Replay witnesses.
+
+### Passive work discovery (experimental, off by default)
+
+PI_BROKER_DISCOVERY: observe emits local pi:discovery:v1 without paths, text
+or accounts; suggest may add a transient hint. guided also asks the parent
+to compare local work, splits and blind review, using only final tool statuses
+for overlap/error reminders. No profile needed for that question; no source
+scan or savings claim without calibration. A directory + ls alone may prompt
+local review, not a split. Hints cost input, never trigger probes.
+
+PI_BROKER_BACKGROUND_READINESS=off disables input preparation, not startup,
+inventory or launch checks. guided requires explicit on for preparation,
+even without a valid profile. Unset flags and restart to undo.
+
+Cached roster per request except forced prompts and unread notices. After a
+headless cut, restore only an unchanged initial loadout on a full record match
+(allow cleared old usage). No saved edits. Fallback IDs/statuses only; collect
+reports as data, not instructions.
+
+PI_BROKER_WORK_PROFILE in a private launcher only. One flat public folder
+under canonical cwd; no links or secrets. One model per provider:
+
+    {"root":"/example/project/papers","readOnly":true,"routes":["slot/model"],"cost":{"soloPerKiB":100,"split":20,"brief":120,"coordination":80,"verify":300,"integrate":200,"wait":100,"rework":250,"transferPerKiB":12,"signal":150,"qualification":130,"localPerKiB":"none"}}
+
+One unit. Solo per full KiB; transfer/tool per started KiB (none only if no
+equivalent). Brief adds packet and prompt/tools/history replay (workflow:
+list, collect, verify; abstain above 1 MiB). Signal once. Bound each branch
+including output, retries, failures and qualification on ALL routes cold and
+warm without sharing; account for serial execution. Bytes aren't quota.
+
+“Find literal RETRY in papers/road.md.” “Compare facts with citations from
+papers/east.md and papers/west.md.” Narrow rules miss cases. Require exact ls
+call, result and disk manifest. Unknown history even before a cut, effects or
+pending reports veto splits. Recheck visible tools, masks, files and capacity
+after callbacks; scripts alone don't qualify. Later hooks may affect delivery.
+
+Splits require PI_ADAPTIVE_POOLS=1 and fresh pi:matching-pools:v2 for every
+possible route, even cold. No authority, reservation or guaranteed gain.
+Parent checks intent, policy, data, independence, evidence and full cost;
+keep first source (sorted for lists) and synthesis. Prefer local tools.
+
 ### Independent extensions
 
-Agent Pi is the common host contract. Broker source imports no sibling extension and reads no sibling's private state. It discovers providers from Pi's registry/auth configuration and manages its own observed health and leases. There is no private catalog or account-health event channel between extensions. Consequently a provider's quota may remain unknown until the broker observes a request/probe; unknown capacity must remain visible as unknown.
+Agent Pi is the common host contract. Broker source imports no sibling extension and reads no sibling's private state. It discovers providers from Pi's registry/auth configuration and manages its own observed health and leases. The optional public matching signal is an aggregate ceiling, not private catalog or account-health access. Consequently a provider's quota may remain unknown until the broker observes a request/probe; unknown capacity must remain visible as unknown.
 
 The standalone fresh-Pi regression loads only a scripted Pi provider and this broker, injects no controller pair, and completes a real isolated child through the broker-owned native adapter. The separate combined-package smoke checks coexistence only. Multi-account's legacy only-active preference no longer removes registered models from the shared Pi registry, so all independent Pi clients see the same catalog.

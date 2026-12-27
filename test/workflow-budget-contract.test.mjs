@@ -38,10 +38,12 @@ test('old graceful pauses without a budget settlement receipt cannot refill a ro
 });
 
 test('unknown output usage fails a bounded root without dispatching more work',async t=>{
- let calls=0;const {root,runner}=fixture(t,async()=>{calls++;return {status:'completed'};});
+ let calls=0;const {root,runner}=fixture(t,async()=>{calls++;return {status:'completed',reportTaskId:'team-one',sessionFile:'/tmp/fixture-session'};});
  runner.initialize([{id:'one',task:'one'},{id:'two',task:'two'}],{...modern,budgets:{maxOutputTokens:100}});
  assert.equal((await runner.execute()).status,'failed');assert.equal(calls,1);
  assert.equal(readJob(root,'team').budgetAccountingUncertain,true);
+ assert.equal(readJob(root,'team').nodes[0].result.reportTaskId,'team-one','accounting failure retains the already-paid terminal artifact');
+ assert.equal(readJob(root,'team').nodes[0].result.usage,undefined,'unknown consumption is not zero');
 });
 
 test('legacy per-node ceilings cannot be replenished by graceful interruption',async t=>{

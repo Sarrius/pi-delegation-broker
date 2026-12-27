@@ -8,10 +8,10 @@
 >
 > - `delegate_workflow` is parent-free by default and returns a durable job id;
 > - status/list/collect/cancel form the lifecycle API;
-> - automatic routing is current-only and subscription-native;
+> - automatic routing requires current eligible subscription capacity or authorized vendor-native metered capacity (cheap/standard);
 > - Cursor Grok/Composer is its native billing pool; Cursor third-party models are explicit-only;
 > - aggregators are explicit user allowlists; an unavailable pool denies rather than broad auto;
-> - provider/account health and receipt-backed learning rank only inside the hard eligible set.
+> - [task-specific model and effort selection](../README.md#dynamic-model-and-reasoning-selection) compares admissible routes, not model names. A public catalog neither authorizes a route nor proves local success.
 >
 > Canonical design and evidence: `~/.pi/research/delegation-doctrine/async-native-routing-research/REPORT.md`.
 

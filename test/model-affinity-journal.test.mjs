@@ -8,6 +8,21 @@ import { ControllerVerifiedRoutingBoard } from "../src/verified-routing-board.mj
 import { RoutingHistoryStore } from "../src/routing-history-store.mjs";
 
 const CAPS = ["code_reasoning", "text_generation"];
+test('a checked high-effort result does not train off/low routing for the same task class',t=>{
+  const root=mkdtempSync(join(tmpdir(),'effort-history-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const store=new RoutingHistoryStore({path:join(root,'history.sqlite')});t.after(()=>store.close());
+  const journal=new ModelAffinityJournal({store});
+  for(let i=0;i<3;i++)journal.recordVerified({resourceId:'p/b',context:'test',capabilities:CAPS,
+    latencyMs:20,outcome:'accepted',effectiveThinking:'high'});
+  const rank=effort=>journal.rank({resourceIds:['p/a','p/b'],capabilities:CAPS,context:'test',efforts:new Map([['p/b',effort]])});
+  assert.deepEqual(rank('low'),['p/a','p/b']);
+  assert.deepEqual(rank('high'),['p/b','p/a']);
+  assert.deepEqual(rank('off'),['p/a','p/b']);
+  for(let i=0;i<3;i++)journal.recordVerified({resourceId:'p/b',context:'test',capabilities:CAPS,
+    latencyMs:20,outcome:'accepted'});
+  assert.deepEqual(rank('off'),['p/a','p/b'],'unknown effective effort is not off');
+});
+
 function journal() {
   const root = mkdtempSync(join(tmpdir(), "affinity-"));
   return { root, path: join(root, "journal.json"), journal: new ModelAffinityJournal({ path: join(root, "journal.json"), now: () => 1000 }) };

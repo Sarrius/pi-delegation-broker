@@ -1,9 +1,10 @@
 import { assertIndependentNodeScopes, storedInputCap, storedOutputCap } from "./delegation-policy.mjs";
 import { basename, dirname, isAbsolute } from "node:path";
+import { randomUUID } from 'node:crypto';
 import { normalizeControllerAcceptanceSpecs } from "./acceptance-plan.mjs";
 import { normalizeContract } from "./child-contract.mjs";
 import {
-  isTerminalJobStatus, readJob, submitJob, updateJob,
+  isTerminalJobStatus, readJob, submitJob, updateJob, liveWorkflowOwner,
 } from "./delegation-job-store.mjs";
 import { normalizeRecursivePolicy } from "./recursive-admission.mjs";
 import {
@@ -44,7 +45,11 @@ export function formatWorkflowSummary(workflowId, state) {
   if (!incomplete.length && !joins.length) return `Workflow ${workflowId} completed.`;
   const lines = incomplete.map((node) => {
     const dependency = node.state === "blocked" ? `dependency failed: ${(node.dependsOn ?? []).join(", ") || "unknown"}` : undefined;
-    const reason = oneLine(node.error) ?? oneLine(node.result?.error) ?? dependency ?? "no terminal reason recorded";
+    const clarification = node.result?.status === "blocked"
+      ? `child needs clarification: ${oneLine(node.result.question) ?? "see node report"}`
+      : node.result?.status === "handback"
+        ? `child handed back: ${oneLine(node.result.handbackReason) ?? "see node report"}` : undefined;
+    const reason = oneLine(node.error) ?? clarification ?? oneLine(node.result?.error) ?? dependency ?? "no terminal reason recorded";
     const route = Array.isArray(node.result?.route) && node.result.route.length
       ? ` [route: ${node.result.route.map((attempt) => `${attempt.resourceId ?? "unassigned"}:${attempt.outcome ?? "unknown"}`).join(" → ")}]`
       : "";
@@ -112,6 +117,8 @@ function normalizeNodes(nodes, { knownIds = [] } = {}) {
       inputs: [...inputs],
       admission: normalizeTaskAdmission(node, index),
       state: "pending",
+      startedAttempts: 0,
+      resumeCount: 0,
       ...(node.tier !== undefined ? { tier: node.tier } : {}),
       ...(capabilities !== undefined ? { capabilities: [...capabilities] } : {}),
       ...(acceptance ? { acceptance: structuredClone(acceptance) } : {}),
@@ -226,6 +233,7 @@ export function closeWorkflow(root, jobId, expectedRevision, now = () => Date.no
 /** Durable read-only dependency scheduler. Model routing and verification remain controller-owned. */
 export class TaskOrchestrator {
   #root; #jobId; #run; #concurrency; #now; #verifyControllerResult;
+  executionClaim = Object.freeze({ id: randomUUID(), pid: process.pid });
   constructor({ root, jobId, path, run, concurrency = 4, now = () => Date.now(), verifyControllerResult } = {}) {
     if (path !== undefined) {
       if (typeof path !== "string" || !isAbsolute(path) || !path.endsWith(".json")) fail("path must be an absolute json path");
@@ -295,9 +303,13 @@ export class TaskOrchestrator {
     if (!state?.nodes || state.kind !== "workflow") fail("not initialized");
     if (isTerminalJobStatus(state.status)) return state;
     const startedAt = state.startedAt ?? this.#now();
-    state = structuredClone(updateJob(this.#root, this.#jobId, (job) => job.status === "cancellation_requested"
-      ? job
-      : ({ ...job, status: "running", startedAt, shutdownReplaySafe: undefined }), this.#now()));
+    state = structuredClone(updateJob(this.#root, this.#jobId, job => {
+      if (isTerminalJobStatus(job.status)) return job;
+      if (liveWorkflowOwner(job)) fail('workflow already has a live execution owner');
+      return { ...job, status: job.status === 'cancellation_requested' ? job.status : 'running',
+        executionClaim: this.executionClaim, startedAt, shutdownReplaySafe: undefined };
+    }, this.#now()));
+    if (isTerminalJobStatus(state.status)) return state;
     let byId = new Map(state.nodes.map((node) => [node.id, node]));
     const running = new Set();
 
@@ -305,6 +317,7 @@ export class TaskOrchestrator {
       state.updatedAt = this.#now();
       const local = structuredClone(state);
       const persisted = updateJob(this.#root, this.#jobId, (current) => {
+        if (current.executionClaim?.id !== this.executionClaim.id) fail('workflow execution claim was superseded');
         if (isTerminalJobStatus(current.status)) return current;
         const localById = new Map(local.nodes.map((node) => [node.id, node]));
         const mergedNodes = current.nodes.map((node) => localById.get(node.id) ?? node);
@@ -314,6 +327,7 @@ export class TaskOrchestrator {
           ...current.team,
           revision: Math.max(local.team.revision ?? 0, current.team.revision ?? 0),
           appendCount: Math.max(local.team.appendCount ?? 0, current.team.appendCount ?? 0),
+          joinStates: evaluateTeamJoins(current.team.joins, mergedNodes, { verifyControllerResult: this.#verifyControllerResult }),
           sealed: current.team.sealed === true || local.team.sealed === true,
           acceptingAppends: current.team.acceptingAppends === false || local.team.acceptingAppends === false ? false : true,
           usage: {
@@ -367,13 +381,27 @@ export class TaskOrchestrator {
       try {
         const attemptBudget = state.team ? Object.freeze({
           acquire: () => {
-            if (state.team.usage.startedAttempts >= state.team.budgets.maxAttempts) return Object.freeze({ granted: false });
-            state.team = {
-              ...state.team,
-              usage: { ...state.team.usage, startedAttempts: state.team.usage.startedAttempts + 1 },
-            };
-            persist();
-            return Object.freeze({ granted: true });
+            let granted = false;
+            const charged = updateJob(this.#root, this.#jobId, current => {
+              const member = current.nodes.find(n => n.id === node.id);
+              const max = Math.min(node.contract?.work?.maxAttempts ?? 8, node.recursion?.maxAttempts ?? 32);
+              if (signal?.aborted || current.status !== 'running' || current.resumePending
+                || current.executionClaim?.id !== this.executionClaim.id
+                || (current.deadlineAt !== undefined && this.#now() >= current.deadlineAt)
+                || !member || (member.resumeCount ?? 0) !== (node.resumeCount ?? 0)
+                || !Number.isSafeInteger(member.startedAttempts) || member.startedAttempts >= max
+                || current.team.usage.startedAttempts >= current.team.budgets.maxAttempts) return current;
+              member.startedAttempts++;
+              current.team.usage.startedAttempts++;
+              granted = true;
+              return current;
+            }, this.#now());
+            if (charged) {
+              state.team = structuredClone(charged.team);
+              state.updatedAt = charged.updatedAt;
+              node.startedAttempts = charged.nodes.find(n => n.id === node.id)?.startedAttempts;
+            }
+            return Object.freeze({ granted });
           },
         }) : undefined;
         const remainingOutputTokens = state.team?.budgets.maxOutputTokens === undefined
@@ -395,12 +423,15 @@ export class TaskOrchestrator {
           ...(attemptBudget ? { attemptBudget } : {}),
           ...(remainingOutputTokens !== undefined ? { controllerBudget: { maxOutputTokens: remainingOutputTokens } } : {}),
         }));
-        // A shutdown discards completion authority, not tokens already consumed.
+        // Preserve the terminal artifact even when accounting refuses completion.
+        node.result = result;
+        // Joined terminal output survives shutdown; interruption never refunds consumed tokens.
         const usageKnown = Number.isSafeInteger(result?.usage?.output) && result.usage.output >= 0;
         const outputTokens = usageKnown ? result.usage.output : 0;
         if (!usageKnown && state.team?.budgets.maxOutputTokens !== undefined) state.budgetAccountingUncertain = true;
         if (state.team) state.team = { ...state.team, usage: { ...state.team.usage, outputTokens: state.team.usage.outputTokens + outputTokens } };
-        if (signal?.aborted) {
+        const settled = ['completed','blocked','handback'].includes(result?.status);
+        if (signal?.aborted && !settled) {
           const cannotResume = !["cancel", "deadline"].includes(signal.reason)
             && (storedInputCap(state) !== undefined || storedOutputCap(state) !== undefined || state.budgetAccountingUncertain);
           node.state = cannotResume ? "failed" : "pending";
@@ -408,7 +439,6 @@ export class TaskOrchestrator {
         } else if (state.budgetAccountingUncertain) {
           node.state = "failed"; node.error = "root output usage is unavailable";
         } else {
-          node.result = result;
           if (state.team?.budgets.maxOutputTokens !== undefined && state.team.usage.outputTokens > state.team.budgets.maxOutputTokens) {
             node.state = "failed";
             node.error = "root team maxOutputTokens budget exceeded";

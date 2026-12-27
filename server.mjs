@@ -704,23 +704,30 @@ export function createBrokerControllerState() {
   };
 }
 
-let controller = createBrokerControllerState();
-
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     let raw = "";
+    let bytes = 0;
+    let oversized = false;
+    req.setEncoding("utf8");
     req.on("data", (chunk) => {
-      raw += chunk;
-      if (raw.length > 64 * 1024) {
-        reject(new Error("Payload too large"));
+      if (oversized) return;
+      bytes += Buffer.byteLength(chunk, "utf8");
+      if (bytes > 64 * 1024) {
+        oversized = true;
+        raw = "";
+        reject(Object.assign(new Error("Payload too large"), { statusCode: 413 }));
+        return;
       }
+      raw += chunk;
     });
     req.on("end", () => {
+      if (oversized) return;
       if (!raw) return resolve({});
       try {
         resolve(JSON.parse(raw));
       } catch (err) {
-        reject(new Error("Invalid JSON body"));
+        reject(Object.assign(new Error("Invalid JSON body"), { statusCode: 400 }));
       }
     });
     req.on("error", reject);
@@ -742,9 +749,9 @@ const HTML_PAGE = `<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Pi Delegation Broker Control Plane</title>
-  <meta name="description" content="Interactive control plane, SQLite lease broker inspector, capability-aware model selector, and live fleet view for @sars267/pi-delegation-broker." />
+  <meta name="description" content="Standalone broker simulator with temporary demo data. Does not launch or manage real Pi agents." />
   <meta property="og:title" content="Pi Delegation Broker Control Plane" />
-  <meta property="og:description" content="Interactive control plane, SQLite lease broker inspector, capability-aware model selector, and live fleet view for @sars267/pi-delegation-broker." />
+  <meta property="og:description" content="Standalone broker simulator with temporary demo data. Does not launch or manage real Pi agents." />
   <style>
     :root {
       --bg: #0b0f17;
@@ -1058,7 +1065,7 @@ const HTML_PAGE = `<!DOCTYPE html>
     <div class="brand">
       <div class="brand-title">
         <span>@sars267/pi-delegation-broker</span>
-        <span class="tag">v0.1.0-alpha.4 · SQLite WAL</span>
+        <span class="tag">DEMO · temporary SQLite · no real agents</span>
       </div>
       <div class="subtitle">Trusted Controller → Signed Registry → SQLite Lease Broker → Scoped Capability → Isolated Child Policy</div>
     </div>
@@ -1617,9 +1624,17 @@ const HTML_PAGE = `<!DOCTYPE html>
 </body>
 </html>`;
 
+// Standalone demo only: never attach this simulator to the installed broker state.
 export function createAppServer() {
-  return createServer(async (req, res) => {
+  let controller = createBrokerControllerState();
+  const server = createServer(async (req, res) => {
     try {
+      // Reject browser cross-origin mutations even on the local demo endpoint.
+      if (req.method === "POST" && req.headers.origin
+        && req.headers.origin !== `http://${req.headers.host}`) {
+        sendJson(res, 403, { error: "Cross-origin mutation denied" });
+        return;
+      }
       const url = new URL(req.url || "/", "http://localhost:3000");
 
       if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
@@ -1703,16 +1718,23 @@ export function createAppServer() {
 
       sendJson(res, 404, { error: "Not found" });
     } catch (error) {
-      sendJson(res, 500, { error: error instanceof Error ? error.message : "Internal server error" });
+      sendJson(res, error?.statusCode === 413 ? 413 : error?.statusCode === 400 ? 400 : 500,
+        { error: error instanceof Error ? error.message : "Internal server error" });
     }
   });
+  server.once("close", () => controller.close());
+  return server;
 }
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (isMain) {
   const port = Number(process.env.PORT || 3000);
   const server = createAppServer();
-  server.listen(port, "0.0.0.0", () => {
-    console.log(`Pi Delegation Broker Control Plane listening on http://0.0.0.0:${port}`);
+  const host = process.env.HOST || "127.0.0.1";
+  server.listen(port, host, () => {
+    console.log(`Pi Delegation Broker DEMO (no real agents) listening on http://${host}:${port}`);
   });
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.once(signal, () => { server.close(); server.closeIdleConnections(); });
+  }
 }
