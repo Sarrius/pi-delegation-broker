@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.1.0-alpha.5 - 2026-12-27
+## 0.1.0-alpha.6 - 2026-12-27
+
+- Includes the changes from the tagged but unpublished alpha.5 candidate. The clean-install check now creates and installs its temporary tarball even during an npm publish dry run. The publish operation itself remains a dry run.
 
 - Requires Node 26 and Pi 1.5+. Finish active work and restart Pi before upgrading. This is an experimental release on npm's `next` channel.
 - Resume blocked or handed-back tasks and workflow nodes with a fresh lease. Retain prior reports, verification evidence, deadlines and remaining budgets. Keep child text out of system notices.

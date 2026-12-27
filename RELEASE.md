@@ -40,8 +40,8 @@ A new package can require a one-time authenticated bootstrap before npm will acc
    git tag -a v0.1.0-alpha.0 -m "v0.1.0-alpha.0"
    git push origin main --follow-tags
    ```
-2. Use **Actions → Publish npm package → Run workflow**. Supply the tag already present in `package.json` (`next` for alpha) and keep `dry_run=false`.
-3. Approve the protected `npm-publish` environment in GitHub.
+2. Use **Actions → Publish npm package → Run workflow** on the exact Git tag. Set `dist_tag=next` for alpha and `dry_run=true`. Approve the protected `npm-publish` environment and confirm a successful dry run with the expected archive and channel.
+3. Run the same workflow on the same tag with `dist_tag=next` and `dry_run=false`. Approve the protected environment for this upload only after confirming the version is still unpublished.
 4. Verify on npm that the version, provenance attestation, repository link and file list match the reviewed release.
 5. Create GitHub release notes from `CHANGELOG.md` after the npm publish succeeds.
 
